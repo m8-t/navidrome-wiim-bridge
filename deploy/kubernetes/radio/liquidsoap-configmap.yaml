@@ -12,6 +12,9 @@ data:
     bridge = environment.get(default="http://wiim-bridge:8098", "RADIO_BRIDGE_URL")
     token = environment.get("BRIDGE_RADIO_TOKEN")
 
+    # Measure each track's loudness (LUFS) when it is decoded; the files carry no ReplayGain tags.
+    enable_lufs_track_gain_metadata()
+
     # null means "nothing now, ask again after retry_delay".
     def next_track() =
       try
@@ -40,6 +43,10 @@ data:
 
     # The whole file is downloaded before it plays, so allow time for large files.
     radio = request.dynamic(retry_delay=3., timeout=90., next_track)
+
+    # Even out loudness between tracks, then blend each track into the next.
+    radio = normalize_track_gain(radio)
+    radio = crossfade(fade_in=3., fade_out=3., radio)
 
     # Silence instead of a dead stream while the bridge has nothing to play.
     radio = mksafe(radio)
