@@ -8,6 +8,12 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.15.2] - 2026-12-16
+
+### Fixed
+
+- The seek bar no longer jumps ahead and back to the start when you switch tracks. Right after a track change the amplifier can still report the old track's position; the bridge now ignores it for up to 3 seconds.
+
 ## [0.15.1] - 2026-12-16
 
 ### Changed

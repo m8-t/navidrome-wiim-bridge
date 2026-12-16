@@ -50,6 +50,7 @@ SEEK_VERIFY_CHECKS = 4
 SEEK_TOLERANCE = 3
 SEEK_HOLD_S = 3.0
 SEEK_HOLD_TOLERANCE = 2.0
+TRACK_HOLD_S = 3.0
 PLAY_HOLD_S = 3.0
 CORS_ORIGIN = {"Access-Control-Allow-Origin": "*"}
 CORS_PREFLIGHT = {
@@ -142,6 +143,7 @@ class Jukebox:
         self._position_ms = 0
         self._position_at = 0.0
         self._seek_hold: tuple[int, float, float] | None = None
+        self._track_hold: tuple[int, float, float] | None = None
         self._play_hold_until = float("-inf")
         self._boot_id = secrets.token_hex(4)
         self._queue_version = 0
@@ -400,6 +402,7 @@ class Jukebox:
             self.loaded = False
             self.playing = False
             self._seek_hold = None
+            self._track_hold = None
             self._play_hold_until = float("-inf")
             self._set_position(0)
             self._feed_plays(None)
@@ -418,6 +421,8 @@ class Jukebox:
             self._position_at = status.sampled_at
             self._feed_plays(status.position_s)
         self._apply_seek_hold(previous)
+        if status.position_s is not None:
+            self._apply_track_hold()
 
     def _apply_seek_hold(self, previous_index: int) -> None:
         hold = self._seek_hold
@@ -436,6 +441,23 @@ class Jukebox:
         expected = target_s + elapsed
         if abs(self._position_ms / 1000 - expected) <= SEEK_HOLD_TOLERANCE:
             self._seek_hold = None
+            return
+        self.position = int(expected)
+        self._position_ms = round(expected * 1000)
+        self._position_at = self._wall()
+
+    def _apply_track_hold(self) -> None:
+        hold = self._track_hold
+        if hold is None:
+            return
+        index, target_s, set_at = hold
+        elapsed = self._wall() - set_at
+        if self.current != index or not self.playing or not 0 <= elapsed < TRACK_HOLD_S:
+            self._track_hold = None
+            return
+        expected = target_s + elapsed
+        if self._position_ms / 1000 <= expected + SEEK_HOLD_TOLERANCE:
+            self._track_hold = None
             return
         self.position = int(expected)
         self._position_ms = round(expected * 1000)
@@ -504,6 +526,7 @@ class Jukebox:
         self._replace_queue(songs)
         self._songs_changed()
         self._seek_hold = None
+        self._track_hold = None
         self._play_hold_until = float("-inf")
         self.current = 0
         self.loaded = False
@@ -549,12 +572,14 @@ class Jukebox:
             self.loaded = True
             if self.position > 0:
                 await self._seek_when_playing(self.current, self.position)
+            self._track_hold = (self.current, float(self.position), self._wall())
         self._position_at = self._wall()
         self.playing = True
         self._play_hold_until = self._clock() + PLAY_HOLD_S
 
     async def _stop(self, ids: Sequence[str], index: Any, offset: Any, gain: Any) -> None:
         self._seek_hold = None
+        self._track_hold = None
         self._play_hold_until = float("-inf")
         if self.loaded:
             await self._player.pause()
@@ -566,6 +591,7 @@ class Jukebox:
         target = self._require_index(index)
         seconds = offset or 0
         self._seek_hold = None
+        self._track_hold = None
         if self.loaded:
             if target != self.current:
                 await self._player.play_index(target)
@@ -573,6 +599,7 @@ class Jukebox:
                     await self._seek_when_playing(target, seconds)
                 if self.playing:
                     self._play_hold_until = self._clock() + PLAY_HOLD_S
+                    self._track_hold = (target, float(seconds), self._wall())
                 else:
                     await self._player.pause()
             else:
@@ -590,6 +617,7 @@ class Jukebox:
             self.loaded = False
             self.playing = False
             self._seek_hold = None
+            self._track_hold = None
             self._play_hold_until = float("-inf")
             self._set_position(0)
         elif self.loaded:
@@ -608,6 +636,7 @@ class Jukebox:
         self._replace_queue([])
         self._songs_changed()
         self._seek_hold = None
+        self._track_hold = None
         self._play_hold_until = float("-inf")
         self.current = 0
         self.loaded = False
@@ -684,6 +713,7 @@ class Jukebox:
             self.loaded = False
             self.playing = False
             self._seek_hold = None
+            self._track_hold = None
             self._play_hold_until = float("-inf")
             raise
 
