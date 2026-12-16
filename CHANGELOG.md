@@ -8,6 +8,16 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.15.1] - 2026-12-16
+
+### Changed
+
+- The example `radio.liq` crossfades between tracks and normalizes their loudness.
+
+### Fixed
+
+- The amplifier no longer plays a different track than the one picked after its own shuffle was switched on outside the bridge. The bridge set the device's loop mode only at the first queue after a start; it now sets it at every new queue.
+
 ## [0.15.0] - 2026-11-17
 
 ### Added

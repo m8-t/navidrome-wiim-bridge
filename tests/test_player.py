@@ -631,23 +631,57 @@ def test_set_repeat_rejects_unknown_modes_without_a_device_call(name: str) -> No
     assert fake.calls == []
 
 
-def test_first_load_applies_the_loop_mode_once() -> None:
+def loop_mode_calls(fake: FakeWiim) -> list[tuple[Any, ...]]:
+    return [args for name, args in fake.calls if name == "queue_set_loop_mode"]
+
+
+def test_every_load_applies_the_loop_mode_before_queue_create() -> None:
     fake = FakeWiim()
     player = Player(fake, url_for)  # type: ignore[arg-type]
     run(player.load([tr("a")]))
-    assert fake.calls[0] == ("queue_set_loop_mode", (4,))
     run(player.load([tr("a")]))
     run(player.clear())
     run(player.load([tr("a")]))
-    assert names(fake).count("queue_set_loop_mode") == 1
+    assert loop_mode_calls(fake) == [(4,), (4,), (4,)]
+    order = names(fake)
+    loads = [i for i, n in enumerate(order) if n == "queue_set_loop_mode"]
+    creates = [i for i, n in enumerate(order) if n == "queue_create"]
+    assert len(creates) == 3
+    assert all(m < c for m, c in zip(loads, creates, strict=True))
 
 
-def test_a_mode_set_before_the_first_load_is_not_sent_again() -> None:
+def test_a_mode_set_before_the_first_load_is_sent_at_every_load() -> None:
     fake = FakeWiim()
     player = Player(fake, url_for)  # type: ignore[arg-type]
     run(player.set_repeat("one"))
     run(player.load([tr("a")]))
-    assert [args for name, args in fake.calls if name == "queue_set_loop_mode"] == [(1,)]
+    run(player.load([tr("a")]))
+    assert loop_mode_calls(fake) == [(1,), (1,), (1,)]
+
+
+class LoopMemoryWiim(FakeWiim):
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop_mode: int | None = None
+        self.mode_at_create: list[int | None] = []
+
+    async def queue_set_loop_mode(self, mode: int) -> str:
+        self.loop_mode = mode
+        return await super().queue_set_loop_mode(mode)
+
+    async def queue_create(self, context: str) -> str:
+        self.mode_at_create.append(self.loop_mode)
+        return await super().queue_create(context)
+
+
+def test_a_loop_mode_changed_on_the_device_is_corrected_at_the_next_load() -> None:
+    fake = LoopMemoryWiim()
+    player = Player(fake, url_for)  # type: ignore[arg-type]
+    run(player.load([tr("a")]))
+    fake.loop_mode = 3
+    run(player.load([tr("a")]))
+    assert fake.mode_at_create == [4, 4]
+    assert fake.loop_mode == 4
 
 
 def test_loop_mode_failure_at_load_is_retried_at_the_next_load(
@@ -666,7 +700,7 @@ def test_loop_mode_failure_at_load_is_retried_at_the_next_load(
     fake.timing_out = set()
     run(player.load([tr("a")]))
     run(player.load([tr("a")]))
-    assert names(fake).count("queue_set_loop_mode") == 2
+    assert names(fake).count("queue_set_loop_mode") == 3
 
 
 def test_loop_mode_timeout_at_load_does_not_fail_the_load() -> None:

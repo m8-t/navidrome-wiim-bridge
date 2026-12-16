@@ -74,7 +74,6 @@ class Player:
         self._index: int | None = None
         self._in_control = False
         self._repeat = "off"
-        self._loop_mode_applied = False
 
     @property
     def tracks(self) -> tuple[Track, ...]:
@@ -124,11 +123,10 @@ class Player:
             raise ValueError(f"unknown repeat mode {repeat!r}")
         await self._wiim.queue_set_loop_mode(LOOP_MODES[repeat])
         self._repeat = repeat
-        self._loop_mode_applied = True
 
     async def _apply_loop_mode(self) -> None:
-        if self._loop_mode_applied:
-            return
+        # The device loop mode is global and can be changed outside the bridge
+        # (e.g. a device-side shuffle), so it is sent on every load.
         try:
             await self.set_repeat(self._repeat)
         except (UpnpError, *REQUEST_ERRORS) as exc:
