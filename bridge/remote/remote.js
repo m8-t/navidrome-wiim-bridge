@@ -1,6 +1,6 @@
 import {
   makeAuth, apiParams, formatTime, previousTarget, nextTarget, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, collectMix, bucketGenres, bucketFetchGenres, playCalls, addCalls,
-  estimatePosition, reconcilePosition, gainToPercent, percentToGain, unwrap,
+  estimatePosition, reconcilePosition, clockRunning, gainToPercent, percentToGain, unwrap,
   formatDuration, queueSummary, progressFraction, trackArtistIfDifferent, silenceWav,
   mediaMetadataInit, positionState, needsRefresh, needsEntries, isAddOnly, createLanes,
   playNextCalls, radioNowPlayingText, radioGenreHint, toggleRadioBucket, radioSettingsBody, moveEntry, indexAfterMove, dragTargetIndex, dragShift, autoScrollStep, sortAlbumsByYear,
@@ -14,6 +14,7 @@ const MIX_KEY = "wiimRemoteRandomMix";
 const MIX_COUNTS = [100, 250, 500];
 const MIX_HEAD_CALLS = 3;
 const POLL_MS = 1500;
+const STARTING_POLL_MS = 400;
 const HIDDEN_POLL_MS = 3000;
 const IDLE_TICK_MS = 1000;
 const TICK_LEAD_MS = 20;
@@ -60,7 +61,7 @@ const el = (tag, className, text) => {
 };
 
 let auth = null;
-let status = { currentIndex: 0, playing: false, gain: 0, position: 0, muted: false, shuffle: false, repeat: "off" };
+let status = { currentIndex: 0, playing: false, starting: false, gain: 0, position: 0, muted: false, shuffle: false, repeat: "off" };
 let entries = [];
 let polledAt = Date.now();
 let anchorGeneration = 0;
@@ -76,6 +77,7 @@ let dragging = false;
 let gainTouchedAt = -Infinity;
 let gainTimer = null;
 let statusTimer = null;
+let startingTimer = null;
 let queueKey = null;
 let queueIndex = -1;
 let mixGenres = null;
@@ -202,11 +204,12 @@ function reportedPosition(next) {
 function applyStatus(next, list) {
   const currentIndex = next.currentIndex ?? 0;
   const playing = Boolean(next.playing);
+  const starting = Boolean(next.starting);
   const position = reconcilePosition({
     shown: estimated(),
     reported: reportedPosition(next),
-    playing,
-    wasPlaying: status.playing,
+    playing: clockRunning({ playing, starting }),
+    wasPlaying: clockRunning(status),
     sameTrack: currentIndex === status.currentIndex,
     forced: forceAnchor || generation !== anchorGeneration,
   });
@@ -215,6 +218,7 @@ function applyStatus(next, list) {
   status = {
     currentIndex,
     playing,
+    starting,
     gain: Number(next.gain) || 0,
     position,
     muted: Boolean(next.muted),
@@ -228,6 +232,17 @@ function applyStatus(next, list) {
   }
   render();
   applyMedia();
+  armStartingPoll();
+}
+
+function armStartingPoll() {
+  clearTimeout(startingTimer);
+  startingTimer = null;
+  if (!status.starting || !auth || !visible()) return;
+  startingTimer = setTimeout(() => {
+    startingTimer = null;
+    poll();
+  }, STARTING_POLL_MS);
 }
 
 function currentSong() {
@@ -352,7 +367,7 @@ function render() {
 function estimated() {
   const song = currentSong();
   const duration = song ? Number(song.duration) || 0 : 0;
-  return estimatePosition(status.position, status.playing, polledAt, Date.now(), duration);
+  return estimatePosition(status.position, clockRunning(status), polledAt, Date.now(), duration);
 }
 
 function renderTime() {
@@ -365,7 +380,7 @@ function scheduleTick() {
   tickTimer = null;
   if (!auth || !visible()) return;
   let delay = IDLE_TICK_MS;
-  if (status.playing) {
+  if (clockRunning(status)) {
     const position = estimated();
     delay = (Math.floor(position) + 1 - position) * 1000 + TICK_LEAD_MS;
   }
@@ -772,7 +787,7 @@ function glideTo(index) {
 
 function goToIndex(index, { start = false } = {}) {
   if (index !== status.currentIndex) {
-    status = { ...status, currentIndex: index, position: 0 };
+    status = { ...status, currentIndex: index, position: 0, starting: status.playing || start };
     polledAt = Date.now();
     forceAnchor = true;
     const calls = [{ action: "skip", index, offset: 0 }];

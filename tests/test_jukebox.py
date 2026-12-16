@@ -25,7 +25,9 @@ from bridge.jukebox import (
     SEEK_TOLERANCE,
     SEEK_WAIT_STEP,
     SEEK_WAIT_TIMEOUT,
+    STARTING_REUSE_S,
     SYNC_REUSE_S,
+    TRACK_HOLD_S,
     Jukebox,
     JukeboxError,
     add_jukebox_routes,
@@ -239,6 +241,7 @@ def test_set_returns_status_and_touches_no_device() -> None:
             "gain": 0.5,
             "position": 0,
             "positionMs": 0,
+            "starting": False,
             "muted": False,
             "shuffle": False,
             "repeat": "off",
@@ -1123,78 +1126,173 @@ def make_walled_timed() -> tuple[Jukebox, FakePlayer, list[float]]:
     return jb, player, wall
 
 
-def at(jb: Jukebox, player: FakePlayer, wall: list[float], pos: float, elapsed: float) -> int:
+def reading(
+    jb: Jukebox,
+    player: FakePlayer,
+    wall: list[float],
+    pos: float | None,
+    elapsed: float,
+    *,
+    status: str = "play",
+) -> dict[str, Any]:
     wall[0] += elapsed
-    player.pos, player.sampled_at = pos, wall[0]
-    return int(do(jb, "status")["jukeboxStatus"]["positionMs"])
+    player.override = PlayerStatus(
+        player.idx, player.is_playing, pos, True, status, sampled_at=wall[0]
+    )
+    return do(jb, "status")["jukeboxStatus"]  # type: ignore[no-any-return]
 
 
-def skipped_setup() -> tuple[Jukebox, FakePlayer, list[float]]:
+def at(jb: Jukebox, player: FakePlayer, wall: list[float], pos: float, elapsed: float) -> int:
+    return int(reading(jb, player, wall, pos, elapsed)["positionMs"])
+
+
+def skipped_setup(
+    offset: int | None = None, songs: Sequence[str] = ("a", "b")
+) -> tuple[Jukebox, FakePlayer, list[float]]:
     jb, player, wall = make_walled_timed()
-    do(jb, "set", ["a", "b"])
+    do(jb, "set", list(songs))
     do(jb, "start")
     wall[0] += 5.0
     player.pos, player.sampled_at = 34.0, wall[0]
     do(jb, "status")
-    do(jb, "skip", index=1)
+    jb._track_hold = None
+    do(jb, "skip", index=1, offset=offset)
     return jb, player, wall
 
 
-def test_track_hold_masks_old_track_position() -> None:
+def test_track_hold_freezes_position_at_zero_over_several_polls() -> None:
     jb, player, wall = skipped_setup()
-    assert at(jb, player, wall, 34.0, 1.0) == 1000
     status = do(jb, "status")["jukeboxStatus"]
-    assert status["currentIndex"] == 1
-    assert status["position"] == 1
+    assert (status["positionMs"], status["starting"]) == (0, True)
+    for elapsed in (0.6, 0.6, 1.0, 1.5):
+        status = reading(jb, player, wall, 34.0, elapsed)
+        assert (status["currentIndex"], status["position"], status["positionMs"]) == (1, 0, 0)
+        assert status["starting"] is True
+    wall[0] += 0.3
+    assert do(jb, "get")["jukeboxPlaylist"]["positionMs"] == 0
 
 
-def test_track_hold_releases_on_low_reading() -> None:
+def test_track_hold_load_status_with_small_position_stays_zero() -> None:
     jb, player, wall = skipped_setup()
-    assert at(jb, player, wall, 34.0, 1.0) == 1000
-    assert at(jb, player, wall, 0.5, 0.5) == 500
+    status = reading(jb, player, wall, 0.8, 1.0, status="load")
+    assert (status["positionMs"], status["starting"]) == (0, True)
+
+
+@pytest.mark.parametrize("pos", [0.0, -1.0])
+def test_track_hold_zero_or_negative_position_stays_zero(pos: float) -> None:
+    jb, player, wall = skipped_setup()
+    status = reading(jb, player, wall, pos, 1.0)
+    assert (status["positionMs"], status["starting"]) == (0, True)
+
+
+def test_track_hold_releases_on_first_real_reading() -> None:
+    jb, player, wall = skipped_setup()
+    assert at(jb, player, wall, 34.0, 1.0) == 0
+    status = reading(jb, player, wall, 0.4, 1.3)
+    assert (status["positionMs"], status["starting"]) == (400, False)
     assert jb._track_hold is None
-    assert at(jb, player, wall, 40.0, 0.5) == 40000
+    wall[0] += 0.25
+    assert jb._position_now_ms() == 650
+    assert at(jb, player, wall, 1.0, 0.25) == 1000
 
 
-def test_track_hold_does_not_mask_reading_behind_expected() -> None:
+def test_track_hold_masks_small_stale_position_of_old_track() -> None:
     jb, player, wall = skipped_setup()
-    assert at(jb, player, wall, 0.0, 2.5) == 0
+    status = reading(jb, player, wall, 1.5, 0.3)
+    assert (status["positionMs"], status["starting"]) == (0, True)
 
 
-def test_track_hold_expires_after_three_seconds() -> None:
+def test_track_hold_expires_after_the_cap() -> None:
     jb, player, wall = skipped_setup()
-    assert at(jb, player, wall, 34.0, 3.5) == 34000
+    assert at(jb, player, wall, 34.0, TRACK_HOLD_S - 1.0) == 0
+    status = reading(jb, player, wall, 34.0, 1.5)
+    assert (status["positionMs"], status["starting"]) == (34000, False)
     assert jb._track_hold is None
 
 
-def test_track_hold_releases_on_index_change() -> None:
+def test_track_hold_expires_after_the_cap_without_a_reading() -> None:
     jb, player, wall = skipped_setup()
-    player.idx = 0
-    assert at(jb, player, wall, 34.0, 1.0) == 34000
+    status = reading(jb, player, wall, None, 2.0)
+    assert (status["positionMs"], status["starting"]) == (0, True)
+    status = reading(jb, player, wall, None, TRACK_HOLD_S)
+    assert status["starting"] is False
+    assert status["positionMs"] > 0
+
+
+def test_track_hold_follows_a_third_index_at_once() -> None:
+    jb, player, wall = skipped_setup(songs=("a", "b", "c"))
+    player.idx = 2
+    status = reading(jb, player, wall, 34.0, 1.0)
+    assert (status["currentIndex"], status["positionMs"], status["starting"]) == (2, 34000, False)
     player.idx = 1
     assert at(jb, player, wall, 34.0, 0.2) == 34000
+
+
+def test_track_hold_masks_old_queue_index_with_old_position() -> None:
+    jb, player, wall = skipped_setup()
+    player.idx = 0
+    for pos in (34.0, 0.3):
+        status = reading(jb, player, wall, pos, 0.4)
+        assert status["currentIndex"] == 1
+        assert (status["positionMs"], status["starting"]) == (0, True)
+    player.idx = 1
+    status = reading(jb, player, wall, 0.4, 0.4)
+    assert (status["currentIndex"], status["positionMs"], status["starting"]) == (1, 400, False)
+
+
+def test_track_hold_accepts_old_index_after_the_cap() -> None:
+    jb, player, wall = skipped_setup()
+    player.idx = 0
+    status = reading(jb, player, wall, 34.0, TRACK_HOLD_S + 0.5)
+    assert (status["currentIndex"], status["positionMs"], status["starting"]) == (0, 34000, False)
+
+
+def test_track_hold_fast_double_skip_keeps_the_last_target() -> None:
+    jb, player, wall = skipped_setup(songs=("a", "b", "c"))
+    wall[0] += 0.2
+    do(jb, "skip", index=2)
+    player.idx = 1
+    status = reading(jb, player, wall, 0.3, 0.2)
+    assert (status["currentIndex"], status["positionMs"], status["starting"]) == (2, 0, True)
+    player.idx = 2
+    status = reading(jb, player, wall, 0.4, 0.4)
+    assert (status["currentIndex"], status["positionMs"], status["starting"]) == (2, 400, False)
+
+
+def test_track_hold_old_index_reading_scrobbles_nothing_for_the_old_track() -> None:
+    jb, player, sink, wall = make_scrobbling()
+    do(jb, "set", ["a", "b"])
+    do(jb, "start")
+    sample(jb, player, wall, 1000.0, 20.0)
+    sink.take()
+    do(jb, "skip", index=1)
+    sample(jb, player, wall, 1000.4, 20.4, idx=0)
+    assert not [e for e in sink.take() if e.song_id == "a" and not e.submission]
+    assert jb.current == 1
 
 
 def test_track_hold_releases_on_pause() -> None:
     jb, player, wall = skipped_setup()
     jb._play_hold_until = float("-inf")
     player.is_playing = False
-    assert at(jb, player, wall, 34.0, 1.0) == 34000
+    status = reading(jb, player, wall, 34.0, 1.0)
+    assert (status["positionMs"], status["starting"]) == (34000, False)
     player.is_playing = True
     assert at(jb, player, wall, 34.0, 0.2) == 34000
 
 
-def test_track_hold_with_offset_accepts_reading_near_offset() -> None:
+def test_track_hold_not_set_for_offset_beyond_seek_tolerance() -> None:
     jb, player, wall = make_walled_timed()
     do(jb, "set", ["a", "b"])
     do(jb, "start")
     wall[0] += 5.0
-    player.pos, player.sampled_at = 34.0, wall[0]
+    player.pos, player.sampled_at = 0.0, wall[0]
     do(jb, "status")
-    player.pos = 0.0
-    do(jb, "skip", index=1, offset=30)
-    assert at(jb, player, wall, 32.5, 1.0) == 32500
+    do(jb, "skip", index=1, offset=SEEK_TOLERANCE + 27)
     assert jb._track_hold is None
+    status = do(jb, "status")["jukeboxStatus"]
+    assert status["starting"] is False
+    assert status["positionMs"] >= 30000
 
 
 def test_track_hold_masks_stale_position_after_start_of_new_queue() -> None:
@@ -1206,8 +1304,57 @@ def test_track_hold_masks_stale_position_after_start_of_new_queue() -> None:
     do(jb, "status")
     do(jb, "set", ["a", "b"])
     do(jb, "start")
-    player.pos = 34.0
-    assert at(jb, player, wall, 34.0, 1.0) == 1000
+    status = reading(jb, player, wall, 34.0, 1.0)
+    assert (status["positionMs"], status["starting"]) == (0, True)
+    assert do(jb, "get")["jukeboxPlaylist"]["starting"] is True
+
+
+def test_start_with_a_large_position_sets_no_hold() -> None:
+    jb, player, _ = make_walled_timed()
+    do(jb, "set", ["a", "b"])
+    jb.position = 30
+    player.pos = 0.0
+    do(jb, "start")
+    assert jb._track_hold is None
+
+
+def test_starting_field_is_false_without_a_hold() -> None:
+    jb, _, _ = make_walled_timed()
+    assert do(jb, "status")["jukeboxStatus"]["starting"] is False
+    do(jb, "set", ["a"])
+    assert do(jb, "get")["jukeboxPlaylist"]["starting"] is False
+
+
+def test_starting_shortens_the_sync_reuse_window(reuse_window: None) -> None:
+    player = FakePlayer()
+    fake = FakeTime()
+    wall = [1000.0]
+    jb = Jukebox(
+        player,  # type: ignore[arg-type]
+        lookup,
+        sleep=fake.sleep,
+        clock=fake.clock,
+        wall=lambda: wall[0],
+    )
+    do(jb, "set", ["a", "b"])
+    do(jb, "start")
+    assert jb._starting() is True
+    base = player.refreshes
+    fake.now = STARTING_REUSE_S - 0.01
+    do(jb, "status")
+    assert player.refreshes == base
+    fake.now = STARTING_REUSE_S
+    do(jb, "status")
+    assert player.refreshes == base + 1
+    wall[0] += 0.4
+    player.override = PlayerStatus(0, True, 0.3, True, "play", sampled_at=wall[0])
+    fake.now = 2 * STARTING_REUSE_S
+    do(jb, "status")
+    assert jb._starting() is False
+    assert player.refreshes == base + 2
+    fake.now += STARTING_REUSE_S + 0.1
+    do(jb, "status")
+    assert player.refreshes == base + 2
 
 
 def test_same_track_seek_after_skip_uses_only_seek_hold() -> None:
@@ -2163,6 +2310,7 @@ def test_polls_reuse_a_device_reading_younger_than_the_window(
     jb, player, fake = make_timed()
     do(jb, "set", ["a", "b"])
     do(jb, "start")
+    jb._track_hold = None
     base = player.refreshes
     assert base == 1
     for now in (0.0, 0.5, SYNC_REUSE_S - 0.001):

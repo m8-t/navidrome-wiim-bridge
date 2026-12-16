@@ -6,7 +6,7 @@ import {
   makeAuth, apiParams, formatTime, previousTarget, nextTarget, chunk, playCalls,
   addCalls, estimatePosition, gainToPercent, percentToGain, unwrap,
   formatDuration, queueSummary, progressFraction, trackArtistIfDifferent, silenceWav,
-  mediaMetadataInit, positionState, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, mergeRandom, isInterlude, isInstrumental, collectMix, needsRefresh, reconcilePosition,
+  mediaMetadataInit, positionState, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, mergeRandom, isInterlude, isInstrumental, collectMix, needsRefresh, reconcilePosition, clockRunning,
   needsEntries, isAddOnly, isBarrier, createLanes,
   insertCalls, playNextCalls, moveEntry, indexAfterMove, dragTargetIndex, dragShift, autoScrollStep,
   sortAlbumsByYear, countLabel, playlistInfo, ownPlaylists, createViewStack, normalizeRepeat, nextRepeat,
@@ -1007,4 +1007,22 @@ test("radioSettingsBody", () => {
     { buckets: ["Rock"], skipInterludes: true, skipInstrumentals: false },
   );
   assert.deepEqual(radioSettingsBody({}), { buckets: [], skipInterludes: false, skipInstrumentals: false });
+});
+
+test("clockRunning is true only while playing and not starting", () => {
+  assert.equal(clockRunning({ playing: true, starting: false }), true);
+  assert.equal(clockRunning({ playing: true }), true);
+  assert.equal(clockRunning({ playing: true, starting: true }), false);
+  assert.equal(clockRunning({ playing: false, starting: false }), false);
+  assert.equal(clockRunning({ playing: false, starting: true }), false);
+  assert.equal(clockRunning(null), false);
+});
+
+test("reconcilePosition takes the first reading after starting as is", () => {
+  const wasPlaying = clockRunning({ playing: true, starting: true });
+  const playing = clockRunning({ playing: true, starting: false });
+  assert.equal(rec({ shown: 0, reported: 0.4, playing, wasPlaying }), 0.4);
+  assert.equal(rec({ shown: 0, reported: 1.2, playing, wasPlaying }), 1.2);
+  const still = clockRunning({ playing: true, starting: true });
+  assert.equal(rec({ shown: 0, reported: 0, playing: still, wasPlaying: still }), 0);
 });

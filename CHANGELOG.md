@@ -8,6 +8,17 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.15.3] - 2026-12-16
+
+### Changed
+
+- `jukeboxControl` responses carry an extra `starting` field: true from a track change until the amplifier really plays the new track.
+
+### Fixed
+
+- The seek bar stays at 0:00 after a track change until the amplifier plays the new track, which takes about 2 seconds. It used to count up in that time and then fall back to 0:00.
+- A reading that still names the old track right after a skip no longer switches the remote page back to it.
+
 ## [0.15.2] - 2026-12-16
 
 ### Fixed

@@ -13,7 +13,14 @@ from aiohttp import web
 
 from bridge import __version__
 from bridge.log import clean, redact, song_label
-from bridge.player import LOOP_MODES, Player, PlayerError, QueueDesyncError, Track
+from bridge.player import (
+    LOOP_MODES,
+    Player,
+    PlayerError,
+    PlayerStatus,
+    QueueDesyncError,
+    Track,
+)
 from bridge.scrobble import PlayTracker, Scrobbler
 from bridge.soap import UpnpError
 from bridge.subsonic import AuthResult
@@ -50,7 +57,9 @@ SEEK_VERIFY_CHECKS = 4
 SEEK_TOLERANCE = 3
 SEEK_HOLD_S = 3.0
 SEEK_HOLD_TOLERANCE = 2.0
-TRACK_HOLD_S = 3.0
+TRACK_HOLD_S = 6.0
+TRACK_START_TOLERANCE = 0.5
+STARTING_REUSE_S = 0.3
 PLAY_HOLD_S = 3.0
 CORS_ORIGIN = {"Access-Control-Allow-Origin": "*"}
 CORS_PREFLIGHT = {
@@ -143,7 +152,7 @@ class Jukebox:
         self._position_ms = 0
         self._position_at = 0.0
         self._seek_hold: tuple[int, float, float] | None = None
-        self._track_hold: tuple[int, float, float] | None = None
+        self._track_hold: tuple[int, float, int | None] | None = None
         self._play_hold_until = float("-inf")
         self._boot_id = secrets.token_hex(4)
         self._queue_version = 0
@@ -282,7 +291,8 @@ class Jukebox:
         if action in ("set", "clear", "add"):
             return False
         if action in POLL_ACTIONS:
-            return self._clock() - self._synced_at >= SYNC_REUSE_S
+            reuse = min(SYNC_REUSE_S, STARTING_REUSE_S) if self._starting() else SYNC_REUSE_S
+            return self._clock() - self._synced_at >= reuse
         return True
 
     def _remember(self, songs: Sequence[Mapping[str, Any]]) -> None:
@@ -312,7 +322,7 @@ class Jukebox:
         self._position_at = self._wall()
 
     def _position_now_ms(self) -> int:
-        if not self.playing:
+        if not self.playing or self._starting():
             return self._position_ms
         return self._position_ms + round(max(self._wall() - self._position_at, 0.0) * 1000)
 
@@ -326,6 +336,7 @@ class Jukebox:
             "gain": self.gain,
             "position": self.position,
             "positionMs": self._position_now_ms(),
+            "starting": self._starting(),
             "muted": self.muted,
             "shuffle": self.shuffle,
             "repeat": self.repeat,
@@ -408,11 +419,15 @@ class Jukebox:
             self._feed_plays(None)
             return
         previous = self.current
-        if status.index is not None:
-            self.current = status.index
         self.playing = status.playing
         if not self.playing and self._clock() < self._play_hold_until:
             self.playing = True
+        if self._reports_old_track(status):
+            self._set_position(0)
+            self._feed_plays(0.0)
+            return
+        if status.index is not None:
+            self.current = status.index
         if status.position_s is None:
             self._feed_plays(self._position_now_ms() / 1000)
         else:
@@ -422,7 +437,7 @@ class Jukebox:
             self._feed_plays(status.position_s)
         self._apply_seek_hold(previous)
         if status.position_s is not None:
-            self._apply_track_hold()
+            self._apply_track_hold(status)
 
     def _apply_seek_hold(self, previous_index: int) -> None:
         hold = self._seek_hold
@@ -446,22 +461,36 @@ class Jukebox:
         self._position_ms = round(expected * 1000)
         self._position_at = self._wall()
 
-    def _apply_track_hold(self) -> None:
+    def _starting(self) -> bool:
+        hold = self._track_hold
+        return (
+            hold is not None and self.playing and 0 <= self._wall() - hold[1] < TRACK_HOLD_S
+        )
+
+    def _reports_old_track(self, status: PlayerStatus) -> bool:
+        hold = self._track_hold
+        return (
+            hold is not None
+            and hold[2] is not None
+            and status.index == hold[2]
+            and self._starting()
+        )
+
+    def _apply_track_hold(self, status: PlayerStatus) -> None:
         hold = self._track_hold
         if hold is None:
             return
-        index, target_s, set_at = hold
-        elapsed = self._wall() - set_at
-        if self.current != index or not self.playing or not 0 <= elapsed < TRACK_HOLD_S:
+        if self.current != hold[0] or not self._starting():
             self._track_hold = None
             return
-        expected = target_s + elapsed
-        if self._position_ms / 1000 <= expected + SEEK_HOLD_TOLERANCE:
+        position_s = status.position_s
+        if position_s is None:
+            return
+        elapsed = status.sampled_at - hold[1]
+        if status.status != "load" and 0 < position_s <= elapsed + TRACK_START_TOLERANCE:
             self._track_hold = None
             return
-        self.position = int(expected)
-        self._position_ms = round(expected * 1000)
-        self._position_at = self._wall()
+        self._set_position(0)
 
     async def _seek_when_playing(self, index: int, seconds: int) -> bool:
         if seconds <= SEEK_TOLERANCE:
@@ -565,6 +594,7 @@ class Jukebox:
     async def _start(self, ids: Sequence[str], index: Any, offset: Any, gain: Any) -> None:
         if not self.songs:
             return
+        fresh = False
         if self.loaded:
             await self._player.resume()
         else:
@@ -572,10 +602,13 @@ class Jukebox:
             self.loaded = True
             if self.position > 0:
                 await self._seek_when_playing(self.current, self.position)
-            self._track_hold = (self.current, float(self.position), self._wall())
+            fresh = self.position <= SEEK_TOLERANCE
         self._position_at = self._wall()
         self.playing = True
         self._play_hold_until = self._clock() + PLAY_HOLD_S
+        if fresh:
+            self._track_hold = (self.current, self._wall(), None)
+            self._set_position(0)
 
     async def _stop(self, ids: Sequence[str], index: Any, offset: Any, gain: Any) -> None:
         self._seek_hold = None
@@ -599,7 +632,8 @@ class Jukebox:
                     await self._seek_when_playing(target, seconds)
                 if self.playing:
                     self._play_hold_until = self._clock() + PLAY_HOLD_S
-                    self._track_hold = (target, float(seconds), self._wall())
+                    if seconds <= SEEK_TOLERANCE:
+                        self._track_hold = (target, self._wall(), self.current)
                 else:
                     await self._player.pause()
             else:
@@ -607,7 +641,7 @@ class Jukebox:
                 if self.playing:
                     self._seek_hold = (target, float(seconds), self._wall())
         self.current = target
-        self._set_position(seconds)
+        self._set_position(0 if self._track_hold else seconds)
 
     async def _remove(self, ids: Sequence[str], index: int | None, offset: Any, gain: Any) -> None:
         target = self._require_index(index)

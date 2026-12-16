@@ -146,6 +146,10 @@ export function estimatePosition(position, playing, polledAtMs, nowMs, duration)
 // so smaller disagreements are noise; the local clock is the better 1x predictor.
 export const SNAP_THRESHOLD_S = 1.5;
 
+export function clockRunning(status) {
+  return Boolean(status && status.playing) && !(status && status.starting);
+}
+
 export function reconcilePosition({
   shown, reported, playing, wasPlaying, sameTrack, forced, threshold = SNAP_THRESHOLD_S,
 }) {
