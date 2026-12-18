@@ -74,7 +74,8 @@ class FakeNavidrome:
         self.logins = 0
         self.valid_token = "tok1"
         self.native_song_ids = ["a", "gone", "b"]
-        self.grouping_total = 1435
+        self.grouping_total: int | None = 1435
+        self.native_song_objects: list[dict[str, Any]] | None = None
         self.app = web.Application(client_max_size=16 * 1024 * 1024)
         for path in ("/rest/ping", "/rest/ping.view"):
             self.app.router.add_get(path, self.ping)
@@ -161,10 +162,13 @@ class FakeNavidrome:
         await self._record(request)
         if not self.native_authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
-        ids = self.native_song_ids[: int(request.query["_end"]) - int(request.query["_start"])]
-        return web.json_response(
-            [{"id": i} for i in ids], headers={"X-Total-Count": str(self.grouping_total)}
-        )
+        width = int(request.query["_end"]) - int(request.query["_start"])
+        if self.native_song_objects is not None:
+            items: list[Any] = self.native_song_objects[:width]
+        else:
+            items = [{"id": i} for i in self.native_song_ids[:width]]
+        headers = {} if self.grouping_total is None else {"X-Total-Count": str(self.grouping_total)}
+        return web.json_response(items, headers=headers)
 
     async def scrobble(self, request: web.Request) -> web.Response:
         await self._record(request)
@@ -324,6 +328,82 @@ def test_count_songs_by_grouping_reads_the_total_header() -> None:
         assert await client.count_songs_by_grouping("Instrumental") == 1435
         last = fake.requests[-1]
         assert (last["query"]["_start"], last["query"]["_end"]) == ("0", "1")
+
+    with_client(scenario)
+
+
+def native_song(
+    song_id: str, year: Any = 2001, groupings: Any = ("Instrumental",)
+) -> dict[str, Any]:
+    return {
+        "id": song_id,
+        "title": song_id.upper(),
+        "duration": 123.5,
+        "year": year,
+        "tags": {"grouping": list(groupings)},
+        "path": "/x",
+    }
+
+
+def test_grouped_song_briefs_without_years() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        fake.native_song_objects = [native_song(c) for c in "abcd"]
+        briefs, total = await client.get_grouped_song_briefs(3, "instrumental")
+        assert total == 1435
+        assert briefs[0] == {
+            "id": "a",
+            "title": "A",
+            "duration": 123.5,
+            "year": 2001,
+            "groupings": ["Instrumental"],
+        }
+        assert [b["id"] for b in briefs] == ["a", "b", "c"]
+        native = [r for r in fake.requests if r["path"] == "/api/song"][0]
+        assert native["query"] == {"grouping": "t1", "_sort": "random", "_start": "0", "_end": "3"}
+        assert fake.count("/rest/getSong") == 0
+
+    with_client(scenario)
+
+
+def test_grouped_song_briefs_skip_objects_without_an_id_and_default_the_total() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        fake.grouping_total = None
+        fake.native_song_objects = [{"title": "x"}, native_song("a"), {"id": 5}, native_song("b")]
+        briefs, total = await client.get_grouped_song_briefs(10, "Instrumental")
+        assert [b["id"] for b in briefs] == ["a", "b"]
+        assert total == 2
+
+    with_client(scenario)
+
+
+def test_grouped_song_briefs_with_years_filter_a_large_page() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        fake.native_song_objects = [
+            native_song("a", 1999),
+            native_song("b", 2001),
+            native_song("c", 0),
+            {"id": "d", "title": "D", "duration": 5},
+            native_song("e", 2003),
+            native_song("f", 2010),
+            native_song("g", 2002),
+        ]
+        briefs, total = await client.get_grouped_song_briefs(2, "Instrumental", 2000, 2005)
+        native = [r for r in fake.requests if r["path"] == "/api/song"][0]
+        assert native["query"]["_end"] == "5000"
+        assert [b["id"] for b in briefs] == ["b", "e"]
+        assert total == 1435
+        briefs, _ = await client.get_grouped_song_briefs(10, "Instrumental", None, 2000)
+        assert [b["id"] for b in briefs] == ["a"]
+        briefs, _ = await client.get_grouped_song_briefs(10, "Instrumental", 2005, None)
+        assert [b["id"] for b in briefs] == ["f"]
+
+    with_client(scenario)
+
+
+def test_grouped_song_briefs_unknown_grouping() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        assert await client.get_grouped_song_briefs(5, "Nope") == ([], 0)
+        assert fake.count("/api/song") == 0
 
     with_client(scenario)
 
@@ -1460,6 +1540,97 @@ def test_remote_redirect_and_pages(tmp_path: Path) -> None:
         assert fake.count("/rest/ping.view") == 1
 
     with_bridge(tmp_path, scenario)
+
+
+def with_grouping_bridge(
+    tmp_path: Path,
+    scenario: Callable[[TestClient[Any, Any], FakeNavidrome], Awaitable[None]],
+    grouping: str = "Instrumental",
+) -> None:
+    async def go() -> None:
+        fake = FakeNavidrome()
+        fake.native_song_objects = [native_song(c, 2000 + i) for i, c in enumerate("abcdef")]
+        async with TestServer(fake.app) as server:
+            config = dataclasses.replace(
+                make_config(str(server.make_url("")).rstrip("/"), tmp_path),
+                radio_instrumental_grouping=grouping,
+            )
+            async with TestClient(TestServer(build_app(config, FakeWiim()))) as client:
+                await scenario(client, fake)
+
+    run(go())
+
+
+def test_grouped_songs_endpoint(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        resp = await client.get("/remote/grouped-songs?u=dan&p=pw&size=2")
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["grouping"] == "Instrumental"
+        assert body["total"] == 1435
+        assert [s["id"] for s in body["songs"]] == ["a", "b"]
+        assert body["songs"][0]["groupings"] == ["Instrumental"]
+
+        resp = await client.get("/remote/grouped-songs?u=dan&p=pw&fromYear=2004&toYear=2002")
+        assert [s["id"] for s in (await resp.json())["songs"]] == ["c", "d", "e"]
+
+    with_grouping_bridge(tmp_path, scenario)
+
+
+def test_grouped_songs_endpoint_requires_a_login(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        resp = await client.get("/remote/grouped-songs")
+        assert resp.status == 401
+        resp = await client.get("/remote/grouped-songs?u=dan&p=wrong")
+        assert resp.status == 401
+        assert await resp.json() == {"error": "wrong username or password"}
+        assert fake.count("/api/song") == 0
+        fake.down = True
+        resp = await client.get("/remote/grouped-songs?u=dan&p=pw")
+        assert resp.status == 503
+
+    with_grouping_bridge(tmp_path, scenario)
+
+
+def test_grouped_songs_endpoint_is_off_without_a_grouping(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        resp = await client.get("/remote/grouped-songs?u=dan&p=pw")
+        assert resp.status == 404
+        assert fake.count("/api/song") == 0
+        assert await (await client.get("/remote/config.json")).json() == {
+            "radio": False,
+            "instrumentalGrouping": None,
+        }
+
+    with_grouping_bridge(tmp_path, scenario, grouping="")
+
+
+def test_grouped_songs_endpoint_clamps_the_size(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        for given, sent in (("9999", "500"), ("0", "1"), ("-4", "1"), ("junk", "500"), ("", "500")):
+            resp = await client.get(f"/remote/grouped-songs?u=dan&p=pw&size={given}")
+            assert resp.status == 200
+            assert [r for r in fake.requests if r["path"] == "/api/song"][-1]["query"]["_end"] == sent
+
+    with_grouping_bridge(tmp_path, scenario)
+
+
+def test_grouped_songs_endpoint_reports_a_native_failure_as_502(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        fake.native_authorized = lambda request: False  # type: ignore[method-assign]
+        resp = await client.get("/remote/grouped-songs?u=dan&p=pw")
+        assert resp.status == 502
+        assert "error" in await resp.json()
+
+    with_grouping_bridge(tmp_path, scenario)
+
+
+def test_config_json_carries_the_grouping(tmp_path: Path) -> None:
+    async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
+        body = await (await client.get("/remote/config.json")).json()
+        assert body == {"radio": False, "instrumentalGrouping": "Instrumental"}
+
+    with_grouping_bridge(tmp_path, scenario)
 
 
 def make_creds(tmp_path: Path) -> Path:

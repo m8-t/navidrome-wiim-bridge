@@ -8,6 +8,17 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.16.1] - 2026-12-18
+
+### Added
+
+- The Instrumental chip in the remote page's mix now draws from tracks tagged `GROUPING=Instrumental` (through the new `GET /remote/grouped-songs`, which needs the same login as the page), and shows up even when no genre is called instrumental. `/remote/config.json` reports the tag value as `instrumentalGrouping`.
+
+### Changed
+
+- In the mix, the skip-instrumentals switch no longer skips grouped tracks while the Instrumental chip is selected. With other chips it skips them by grouping as well as by title.
+- When grouped tracks exist, they replace the raw instrumental genres as the source of the Instrumental chip.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added

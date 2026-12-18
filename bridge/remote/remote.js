@@ -1,5 +1,5 @@
 import {
-  makeAuth, apiParams, formatTime, previousTarget, nextTarget, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, collectMix, bucketGenres, bucketFetchGenres, playCalls, addCalls,
+  makeAuth, apiParams, formatTime, previousTarget, nextTarget, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, groupedSongParams, withGroupingBucket, mixSkipInstrumentals, collectMix, bucketGenres, bucketFetchGenres, playCalls, addCalls,
   estimatePosition, reconcilePosition, clockRunning, gainToPercent, percentToGain, unwrap,
   formatDuration, queueSummary, progressFraction, trackArtistIfDifferent, silenceWav,
   mediaMetadataInit, positionState, needsRefresh, needsEntries, isAddOnly, createLanes,
@@ -82,6 +82,7 @@ let queueKey = null;
 let queueIndex = -1;
 let mixGenres = null;
 let radioEnabled = false;
+let instrumentalGrouping = null;
 let radioState = null;
 let radioTimer = null;
 let mixBusy = false;
@@ -1600,8 +1601,10 @@ async function loadFeatures() {
     const resp = await fetch("/remote/config.json");
     const json = await resp.json();
     radioEnabled = json.radio === true;
+    instrumentalGrouping = typeof json.instrumentalGrouping === "string" && json.instrumentalGrouping ? json.instrumentalGrouping : null;
   } catch {
     radioEnabled = false;
+    instrumentalGrouping = null;
   }
 }
 
@@ -1669,7 +1672,7 @@ async function loadGenres(picked) {
   try {
     const body = await api("getGenres");
     const list = (body.genres && body.genres.genre) || [];
-    mixGenres = bucketGenres(list);
+    mixGenres = withGroupingBucket(bucketGenres(list), instrumentalGrouping);
     renderGenres(mixGenres, picked);
   } catch (err) {
     handleError(err);
@@ -1694,6 +1697,14 @@ async function fetchRandom(params) {
   return (body.randomSongs && body.randomSongs.song) || [];
 }
 
+async function fetchGrouped(params) {
+  const query = new URLSearchParams({ ...apiParams(auth), ...params });
+  const resp = await fetch(`/remote/grouped-songs?${query}`);
+  if (!resp.ok) throw new Error(`Grouped songs failed (HTTP ${resp.status})`);
+  const json = await resp.json();
+  return { total: Number(json.total) || 0, songs: Array.isArray(json.songs) ? json.songs : [] };
+}
+
 async function playMix() {
   if (mixBusy) return;
   gesture();
@@ -1705,14 +1716,40 @@ async function playMix() {
   try {
     const base = { count: choice.count, fromYear: choice.fromYear, toYear: choice.toYear };
     const known = new Map((mixGenres || []).map((bucket) => [bucket.name, bucket]));
-    const genres = choice.genres.length
-      ? choice.genres.flatMap((name) => (known.has(name) ? bucketFetchGenres(known.get(name)) : []))
-      : [undefined];
-    const { songs, short } = await collectMix(
-      () => Promise.all(genres.map((genre) => fetchRandom(randomSongParams({ ...base, genre })))),
-      choice.count,
-      { skipInterludes: choice.skipInterludes, skipInstrumentals: choice.skipInstrumentals },
-    );
+    const useGrouped = !!instrumentalGrouping && choice.genres.includes("Instrumental");
+    let groupedLive = useGrouped;
+    let decided = !useGrouped;
+    let genres = [];
+    const rawGenres = (skipInstrumentalBucket) =>
+      choice.genres.length
+        ? choice.genres.flatMap((name) =>
+            known.has(name) && !(skipInstrumentalBucket && name === "Instrumental") ? bucketFetchGenres(known.get(name)) : [],
+          )
+        : [undefined];
+    const fetchRound = async () => {
+      let grouped = [];
+      if (groupedLive) {
+        try {
+          const reply = await fetchGrouped(groupedSongParams(base));
+          grouped = [reply.songs];
+          if (!decided) groupedLive = reply.total > 0;
+        } catch {
+          if (!decided) groupedLive = false;
+        }
+        if (!decided) {
+          decided = true;
+          genres = rawGenres(groupedLive);
+        }
+      }
+      const lists = await Promise.all(genres.map((genre) => fetchRandom(randomSongParams({ ...base, genre }))));
+      return [...lists, ...grouped];
+    };
+    if (!useGrouped) genres = rawGenres(false);
+    const { songs, short } = await collectMix(fetchRound, choice.count, {
+      skipInterludes: choice.skipInterludes,
+      skipInstrumentals: mixSkipInstrumentals(choice, instrumentalGrouping),
+      instrumentalGrouping,
+    });
     if (!songs.length) {
       showStatus("No songs match these filters");
       return;

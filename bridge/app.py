@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -222,6 +223,56 @@ class NavidromeClient:
             raise aiohttp.ClientPayloadError("unusable reply")
         return total
 
+    async def get_grouped_song_briefs(
+        self,
+        size: int,
+        grouping: str,
+        from_year: int | None = None,
+        to_year: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        tag_id = await self._grouping_tag_id(grouping)
+        if tag_id is None:
+            return [], 0
+        bounded = from_year is not None or to_year is not None
+        items, total = await self._native_get(
+            "/api/song",
+            {
+                "grouping": tag_id,
+                "_sort": "random",
+                "_start": "0",
+                "_end": str(GROUPED_YEAR_WINDOW if bounded else size),
+            },
+        )
+        briefs: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            year = item.get("year")
+            year = year if isinstance(year, int) and not isinstance(year, bool) else 0
+            if bounded and (
+                year == 0
+                or (from_year is not None and year < from_year)
+                or (to_year is not None and year > to_year)
+            ):
+                continue
+            tags = item.get("tags")
+            values = tags.get("grouping") if isinstance(tags, dict) else None
+            duration = item.get("duration")
+            briefs.append(
+                {
+                    "id": item["id"],
+                    "title": item["title"] if isinstance(item.get("title"), str) else "",
+                    "duration": duration
+                    if isinstance(duration, int | float) and not isinstance(duration, bool)
+                    else 0,
+                    "year": year,
+                    "groupings": [v for v in values if isinstance(v, str)]
+                    if isinstance(values, list)
+                    else [],
+                }
+            )
+        return briefs[:size], total if total is not None else len(briefs)
+
     async def get_genres(self) -> list[Any]:
         params = subsonic_params(self._user, self._password, self._salt)
         body = await self._ok_body("/rest/getGenres", params)
@@ -359,6 +410,10 @@ def device_port_only(device_port: int) -> Middleware:
     return guard
 
 
+GROUPED_YEAR_WINDOW = 5000
+GROUPED_MAX_SIZE = 500
+_YEAR_RE = re.compile(r"[0-9]{4}")
+
 REMOTE_DIR = Path(__file__).resolve().parent / "remote"
 REMOTE_FILES = ("index.html", "remote.css", "remote.js", "logic.js", "md5.js", "theme-boot.js")
 REMOTE_HEADERS = {
@@ -372,7 +427,12 @@ REMOTE_HEADERS = {
 }
 
 
-def add_remote_routes(app: web.Application, radio_enabled: bool = False) -> None:
+def add_remote_routes(
+    app: web.Application,
+    radio_enabled: bool = False,
+    grouping: str = "",
+    authenticate: Callable[[Mapping[str, str]], Awaitable[AuthResult]] | None = None,
+) -> None:
     async def redirect(request: web.Request) -> web.StreamResponse:
         raise web.HTTPFound("/remote/", headers=REMOTE_HEADERS)
 
@@ -386,9 +446,40 @@ def add_remote_routes(app: web.Application, radio_enabled: bool = False) -> None
         return web.FileResponse(REMOTE_DIR / name, headers=REMOTE_HEADERS)
 
     async def features(request: web.Request) -> web.StreamResponse:
-        return web.json_response({"radio": radio_enabled}, headers=REMOTE_HEADERS)
+        return web.json_response(
+            {"radio": radio_enabled, "instrumentalGrouping": grouping or None},
+            headers=REMOTE_HEADERS,
+        )
+
+    async def grouped_songs(request: web.Request) -> web.StreamResponse:
+        if not grouping or authenticate is None:
+            return web.Response(status=404, text="not found")
+        verdict = await authenticate(dict(request.query))
+        if verdict is AuthResult.REJECTED:
+            return web.json_response({"error": "wrong username or password"}, status=401)
+        if verdict is AuthResult.UNREACHABLE:
+            return web.json_response({"error": "Navidrome is unreachable"}, status=503)
+        query = request.query
+        size = query.get("size", "")
+        count = int(size) if size.lstrip("-").isdigit() else GROUPED_MAX_SIZE
+        count = max(1, min(count, GROUPED_MAX_SIZE))
+        years = [
+            int(v) if _YEAR_RE.fullmatch(v := query.get(name, "")) else None
+            for name in ("fromYear", "toYear")
+        ]
+        if None not in years and years[0] > years[1]:  # type: ignore[operator]
+            years.reverse()
+        try:
+            songs, total = await request.app[NAVIDROME_KEY].get_grouped_song_briefs(
+                count, grouping, years[0], years[1]
+            )
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            logger.warning("grouped songs failed: %s", type(exc).__name__)
+            return web.json_response({"error": "Navidrome request failed"}, status=502)
+        return web.json_response({"grouping": grouping, "total": total, "songs": songs})
 
     app.router.add_get("/remote/config.json", features)
+    app.router.add_get("/remote/grouped-songs", grouped_songs)
     app.router.add_get("/remote", redirect)
     app.router.add_get("/remote/", index)
     app.router.add_get("/remote/{name:.+}", asset)
@@ -513,7 +604,7 @@ def build_app(
             await asyncio.gather(*tasks, return_exceptions=True)
 
         app.cleanup_ctx.append(scrobbling)
-    add_remote_routes(app, config.radio)
+    add_remote_routes(app, config.radio, config.radio_instrumental_grouping, authenticate)
     if config.radio:
         add_radio(app, config, authenticate)
 

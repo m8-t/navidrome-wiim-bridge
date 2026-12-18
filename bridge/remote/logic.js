@@ -270,6 +270,11 @@ export function randomSongParams({ count, fromYear, toYear, genre } = {}) {
   return params;
 }
 
+export function groupedSongParams({ count, fromYear, toYear } = {}) {
+  const { genre, ...params } = randomSongParams({ count, fromYear, toYear });
+  return params;
+}
+
 export function mergeRandom(lists, count, rng = Math.random) {
   const shuffle = (items) => {
     for (let i = items.length - 1; i > 0; i--) {
@@ -387,14 +392,31 @@ export function isInterlude(song) {
   return duration === null || duration < MIX_KEYWORD_MAX_SECONDS;
 }
 
-export function isInstrumental(song) {
-  return !!song && typeof song.title === "string" && INSTRUMENTAL_RE.test(song.title);
+export function isInstrumental(song, grouping = "Instrumental") {
+  if (!song) return false;
+  if (typeof grouping === "string" && grouping !== "" && Array.isArray(song.groupings)) {
+    const wanted = grouping.toLowerCase();
+    if (song.groupings.some((value) => typeof value === "string" && value.toLowerCase() === wanted)) return true;
+  }
+  return typeof song.title === "string" && INSTRUMENTAL_RE.test(song.title);
+}
+
+export function withGroupingBucket(buckets, grouping) {
+  if (!grouping || buckets.some((bucket) => bucket.name === "Instrumental")) return buckets;
+  const extra = { name: "Instrumental", genres: [], songCount: 0 };
+  const other = buckets.findIndex((bucket) => bucket.name === "Other");
+  if (other === -1) return [...buckets, extra];
+  return [...buckets.slice(0, other), extra, ...buckets.slice(other)];
+}
+
+export function mixSkipInstrumentals(choice, grouping) {
+  return choice.skipInstrumentals === true && !(grouping && choice.genres.includes("Instrumental"));
 }
 
 export const MIX_EXTRA_ROUNDS = 3;
 
 export async function collectMix(fetchRound, count, filters = {}, rng = Math.random) {
-  const { skipInterludes = false, skipInstrumentals = false } = filters || {};
+  const { skipInterludes = false, skipInstrumentals = false, instrumentalGrouping } = filters || {};
   const first = await fetchRound();
   if (!skipInterludes && !skipInstrumentals) return { songs: mergeRandom(first, count, rng), short: false };
   const seen = new Set();
@@ -408,7 +430,7 @@ export async function collectMix(fetchRound, count, filters = {}, rng = Math.ran
         if (seen.has(song.id)) continue;
         seen.add(song.id);
         fresh++;
-        if (!(skipInterludes && isInterlude(song)) && !(skipInstrumentals && isInstrumental(song))) {
+        if (!(skipInterludes && isInterlude(song)) && !(skipInstrumentals && isInstrumental(song, instrumentalGrouping))) {
           kept[i].push(song);
           total++;
         }

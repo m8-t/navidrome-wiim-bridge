@@ -6,7 +6,7 @@ import {
   makeAuth, apiParams, formatTime, previousTarget, nextTarget, chunk, playCalls,
   addCalls, estimatePosition, gainToPercent, percentToGain, unwrap,
   formatDuration, queueSummary, progressFraction, trackArtistIfDifferent, silenceWav,
-  mediaMetadataInit, positionState, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, mergeRandom, isInterlude, isInstrumental, collectMix, needsRefresh, reconcilePosition, clockRunning,
+  mediaMetadataInit, positionState, flowTileStyle, flowPosition, flowVelocity, flowTarget, nextPage, mixCalls, randomSongParams, mergeRandom, isInterlude, isInstrumental, withGroupingBucket, mixSkipInstrumentals, groupedSongParams, collectMix, needsRefresh, reconcilePosition, clockRunning,
   needsEntries, isAddOnly, isBarrier, createLanes,
   insertCalls, playNextCalls, moveEntry, indexAfterMove, dragTargetIndex, dragShift, autoScrollStep,
   sortAlbumsByYear, countLabel, playlistInfo, ownPlaylists, createViewStack, normalizeRepeat, nextRepeat,
@@ -1025,4 +1025,62 @@ test("reconcilePosition takes the first reading after starting as is", () => {
   assert.equal(rec({ shown: 0, reported: 1.2, playing, wasPlaying }), 1.2);
   const still = clockRunning({ playing: true, starting: true });
   assert.equal(rec({ shown: 0, reported: 0, playing: still, wasPlaying: still }), 0);
+});
+
+test("isInstrumental reads the groupings case-insensitively", () => {
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["instrumental"] }), true);
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["Live", "INSTRUMENTAL"] }), true);
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["Live"] }), false);
+  assert.equal(isInstrumental({ title: "Plain", groupings: "Instrumental" }), false);
+  assert.equal(isInstrumental({ title: "Plain", groupings: [null, 3] }), false);
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["Instrumental"] }, ""), false);
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["Instrumental"] }, null), false);
+  assert.equal(isInstrumental({ title: "Plain", groupings: ["Mix"] }, "mix"), true);
+  assert.equal(isInstrumental({ title: "Song (Instrumental)", groupings: [] }, null), true);
+});
+
+test("withGroupingBucket adds the Instrumental bucket before Other", () => {
+  const rock = { name: "Rock", genres: ["rock"], songCount: 5 };
+  const other = { name: "Other", genres: ["x"], songCount: 1 };
+  const added = withGroupingBucket([rock, other], "Instrumental");
+  assert.deepEqual(added.map((b) => b.name), ["Rock", "Instrumental", "Other"]);
+  assert.deepEqual(added[1], { name: "Instrumental", genres: [], songCount: 0 });
+  assert.deepEqual(withGroupingBucket([rock], "Instrumental").map((b) => b.name), ["Rock", "Instrumental"]);
+  assert.deepEqual(withGroupingBucket([], "Instrumental").map((b) => b.name), ["Instrumental"]);
+});
+
+test("withGroupingBucket keeps an existing bucket and does nothing when off", () => {
+  const list = [{ name: "Instrumental", genres: ["instrumental"], songCount: 9 }, { name: "Other", genres: [], songCount: 1 }];
+  assert.equal(withGroupingBucket(list, "Instrumental"), list);
+  const plain = [{ name: "Rock", genres: ["rock"], songCount: 5 }];
+  assert.equal(withGroupingBucket(plain, null), plain);
+  assert.equal(withGroupingBucket(plain, ""), plain);
+});
+
+test("mixSkipInstrumentals ignores the switch while the Instrumental chip is picked with a grouping", () => {
+  const choice = (skipInstrumentals, genres) => ({ skipInstrumentals, genres });
+  assert.equal(mixSkipInstrumentals(choice(true, ["Rock"]), "Instrumental"), true);
+  assert.equal(mixSkipInstrumentals(choice(true, ["Rock", "Instrumental"]), "Instrumental"), false);
+  assert.equal(mixSkipInstrumentals(choice(true, ["Instrumental"]), null), true);
+  assert.equal(mixSkipInstrumentals(choice(true, []), "Instrumental"), true);
+  assert.equal(mixSkipInstrumentals(choice(false, ["Rock"]), "Instrumental"), false);
+  assert.equal(mixSkipInstrumentals(choice(false, []), null), false);
+});
+
+test("groupedSongParams normalises like randomSongParams without a genre", () => {
+  assert.deepEqual(groupedSongParams({ count: 50, fromYear: "1990", toYear: "1980", genre: "Rock" }), { size: 50, fromYear: 1980, toYear: 1990 });
+  assert.deepEqual(groupedSongParams({ count: 0, fromYear: "x" }), { size: randomSongParams({}).size });
+  assert.deepEqual(groupedSongParams(), randomSongParams());
+});
+
+test("collectMix keeps grouped songs unless skipInstrumentals is on with a grouping", async () => {
+  const grouped = [{ id: "g1", title: "Quiet", duration: 200, groupings: ["Instrumental"] }];
+  const plain = [{ id: "p1", title: "Loud", duration: 200 }];
+  const fetchRound = async () => [plain, grouped];
+  const kept = await collectMix(fetchRound, 5, { skipInterludes: true, skipInstrumentals: false, instrumentalGrouping: "Instrumental" }, seeded(1));
+  assert.deepEqual(kept.songs.map((s) => s.id).sort(), ["g1", "p1"]);
+  const dropped = await collectMix(fetchRound, 5, { skipInstrumentals: true, instrumentalGrouping: "Instrumental" }, seeded(1));
+  assert.deepEqual(dropped.songs.map((s) => s.id), ["p1"]);
+  const ignored = await collectMix(fetchRound, 5, { skipInstrumentals: true, instrumentalGrouping: null }, seeded(1));
+  assert.deepEqual(ignored.songs.map((s) => s.id).sort(), ["g1", "p1"]);
 });

@@ -239,7 +239,7 @@ def test_routes_absent_when_disabled() -> None:
         resp = await client.put("/radio/settings", json={})
         assert resp.status == 404
         resp = await client.get("/remote/config.json")
-        assert await resp.json() == {"radio": False}
+        assert await resp.json() == {"radio": False, "instrumentalGrouping": "Instrumental"}
         assert fake.random_calls == 0
 
     with_radio(scenario, radio=False)
@@ -249,7 +249,7 @@ def test_capability_flag_when_enabled() -> None:
     async def scenario(client: TestClient[Any, Any], fake: FakeNavidrome) -> None:
         resp = await client.get("/remote/config.json")
         assert resp.status == 200
-        assert await resp.json() == {"radio": True}
+        assert await resp.json() == {"radio": True, "instrumentalGrouping": "Instrumental"}
         assert "default-src 'none'" in resp.headers["Content-Security-Policy"]
 
     with_radio(scenario)

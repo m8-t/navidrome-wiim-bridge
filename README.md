@@ -236,7 +236,7 @@ podman run --rm -p 8098:8098 \
   -e BRIDGE_NAVIDROME_URL=http://navidrome:4533 \
   -e BRIDGE_NAVIDROME_USER=... -e BRIDGE_NAVIDROME_PASSWORD=... \
   -e BRIDGE_SECRET=... \
-  ghcr.io/m8-t/navidrome-wiim-bridge:0.16.0
+  ghcr.io/m8-t/navidrome-wiim-bridge:0.16.1
 ```
 
 ### Kubernetes
@@ -275,8 +275,7 @@ the remote page shows nothing about it.
 | `BRIDGE_RADIO_STATE_PATH` | `--radio-state-path` | none | JSON file that keeps the mix settings across restarts; without it they live in memory only |
 | `BRIDGE_RADIO_STREAM_URL` | `--radio-stream-url` | none | public listen URL, shown with a copy button in the remote page's settings |
 | `BRIDGE_RADIO_FORMAT` | `--radio-format` | `raw` | `format` parameter passed to Navidrome's `stream` call for radio tracks |
-| `BRIDGE_RADIO_INSTRUMENTAL_GROUPING` | none | `Instrumental` | value of the `GROUPING` tag that marks instrumental tracks. The Instrumental bucket also draws from songs with this grouping (read through Navidrome's native API with the bridge's login), and the skip-instrumentals switch skips them. Empty turns the feature off |
-| `BRIDGE_RADIO_INSTRUMENTAL_GROUPING` | none | `Instrumental` | value of the `GROUPING` tag that marks instrumental tracks. The Instrumental bucket also draws from songs with this grouping (read through Navidrome's native API with the bridge's login), and the skip-instrumentals switch skips them. Empty turns the feature off |
+| `BRIDGE_RADIO_INSTRUMENTAL_GROUPING` | none | `Instrumental` | value of the `GROUPING` tag that marks instrumental tracks. The Instrumental bucket also draws from songs with this grouping (read through Navidrome's native API with the bridge's login), and the skip-instrumentals switch skips them. The remote page's mix uses it the same way (Instrumental chip, skip switch). Empty turns the feature off |
 
 The encoder talks to two endpoints, both authenticated with the token as
 `Authorization: Bearer <token>` or `?token=<token>`:
