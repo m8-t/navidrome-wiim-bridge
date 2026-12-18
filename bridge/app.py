@@ -415,12 +415,15 @@ GROUPED_MAX_SIZE = 500
 _YEAR_RE = re.compile(r"[0-9]{4}")
 
 REMOTE_DIR = Path(__file__).resolve().parent / "remote"
-REMOTE_FILES = ("index.html", "remote.css", "remote.js", "logic.js", "md5.js", "theme-boot.js")
+REMOTE_FILES = (
+    "index.html", "remote.css", "remote.js", "logic.js", "md5.js", "theme-boot.js",
+    "localplayer.js",
+)
 REMOTE_HEADERS = {
     "Cache-Control": "no-cache",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; "
-        "media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'self'"
+        "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'"
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",

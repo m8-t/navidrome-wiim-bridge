@@ -1498,7 +1498,7 @@ def assert_remote_security_headers(resp: aiohttp.ClientResponse) -> None:
     csp = resp.headers["Content-Security-Policy"]
     assert csp == (
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; "
-        "media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'self'"
+        "media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'self'"
     )
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
     assert resp.headers["Referrer-Policy"] == "no-referrer"

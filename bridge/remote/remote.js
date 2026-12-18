@@ -7,10 +7,12 @@ import {
   countLabel, playlistInfo, ownPlaylists, createViewStack, normalizeRepeat, nextRepeat,
   THEME_COLORS, loadTheme, saveTheme, isTheme, parseThemeMessage,
 } from "./logic.js";
+import { createLocalJukebox } from "./localplayer.js";
 
 const STORAGE_KEY = "wiimRemoteAuth";
 const LOCK_KEY = "wiimRemoteLockControls";
 const MIX_KEY = "wiimRemoteRandomMix";
+const OUTPUT_KEY = "remote.output";
 const MIX_COUNTS = [100, 250, 500];
 const MIX_HEAD_CALLS = 3;
 const POLL_MS = 1500;
@@ -91,6 +93,8 @@ let searchToken = 0;
 let currentTab = "player";
 let lockActive = false;
 let silentAudio = null;
+let output = loadOutput();
+let local = null;
 let silentUrl = null;
 let audioPrimed = false;
 let needGesture = false;
@@ -138,6 +142,7 @@ function showApp() {
 
 function signOut(message = "") {
   localStorage.removeItem(STORAGE_KEY);
+  destroyLocal();
   closeSheet(false);
   stopLockSession();
   auth = null;
@@ -181,8 +186,47 @@ async function api(method, params = {}, body = null, withAuth = auth) {
   return unwrap(json);
 }
 
+function loadOutput() {
+  return localStorage.getItem(OUTPUT_KEY) === "browser" ? "browser" : "device";
+}
+
+async function songById(id) {
+  const body = await api("getSong", { id });
+  return body.song;
+}
+
+function localJukebox() {
+  if (!local) {
+    local = createLocalJukebox({
+      createAudio: () => {
+        const audio = new Audio();
+        audio.preload = "auto";
+        return audio;
+      },
+      streamUrl: (id) => `/rest/stream?${new URLSearchParams({ ...apiParams(auth), id })}`,
+      getSong: songById,
+      scrobble: (id, submission) => {
+        api("scrobble", { id, submission: String(submission) }).catch(() => {});
+      },
+      storage: localStorage,
+      now: () => Date.now(),
+      random: Math.random,
+      onChange: () => poll(),
+      notify: (message) => showStatus(message),
+    });
+  }
+  return local;
+}
+
+function destroyLocal() {
+  if (!local) return;
+  local.destroy();
+  local = null;
+}
+
 function jukebox(call) {
   const { action, ids, ...rest } = call;
+  if (output === "browser") return localJukebox().control({ action, ...rest }, ids || []);
   if (ids) {
     const body = new URLSearchParams({ action });
     for (const id of ids) body.append("id", id);
@@ -571,7 +615,7 @@ function runCommands(calls) {
         if (call.action !== "add" && body.jukeboxStatus) applyStatus(body.jukeboxStatus);
       }
       if (needsRefresh(calls)) {
-        const { jukeboxPlaylist: list } = await api("jukeboxControl", { action: "get" });
+        const { jukeboxPlaylist: list } = await jukebox({ action: "get" });
         if (!auth) return false;
         const superseded = addLane && (sent !== generation || lanes.pendingMain() !== 0);
         if (!superseded) applyStatus(list, Array.isArray(list.entry) ? list.entry : []);
@@ -599,10 +643,10 @@ async function poll() {
   const sent = generation;
   const stale = () => sent !== generation || lanes.pendingMain() !== 0 || !auth;
   try {
-    const { jukeboxStatus: brief } = await api("jukeboxControl", { action: "status" });
+    const { jukeboxStatus: brief } = await jukebox({ action: "status" });
     if (stale()) return;
     if (needsEntries(brief, knownQueueVersion)) {
-      const { jukeboxPlaylist: list } = await api("jukeboxControl", { action: "get" });
+      const { jukeboxPlaylist: list } = await jukebox({ action: "get" });
       if (stale()) return;
       applyStatus(list, Array.isArray(list.entry) ? list.entry : []);
     } else {
@@ -1394,19 +1438,22 @@ function startLockSession(fromGesture) {
   if (!mediaSupported()) return;
   if (!lockActive) {
     lockActive = true;
-    silentAudio = new Audio();
-    silentAudio.loop = true;
-    silentUrl = URL.createObjectURL(new Blob([silenceWav()], { type: "audio/wav" }));
-    silentAudio.src = silentUrl;
     installHandlers();
   }
+  syncSilence();
   if (fromGesture) tryPlaySilence();
   applyMedia();
 }
 
-function stopLockSession() {
-  if (!lockActive) return;
-  lockActive = false;
+function createSilence() {
+  if (silentAudio) return;
+  silentAudio = new Audio();
+  silentAudio.loop = true;
+  silentUrl = URL.createObjectURL(new Blob([silenceWav()], { type: "audio/wav" }));
+  silentAudio.src = silentUrl;
+}
+
+function disposeSilence() {
   if (silentAudio) {
     silentAudio.pause();
     silentAudio.removeAttribute("src");
@@ -1417,6 +1464,18 @@ function stopLockSession() {
   silentUrl = null;
   audioPrimed = false;
   needGesture = false;
+}
+
+// The silent track is only needed while the amplifier plays; in the browser output the real audio carries the media session.
+function syncSilence() {
+  if (lockActive && output === "device") createSilence();
+  else disposeSilence();
+}
+
+function stopLockSession() {
+  if (!lockActive) return;
+  lockActive = false;
+  disposeSilence();
   metaKey = null;
   removeHandlers();
   try {
@@ -1902,6 +1961,36 @@ function bindTheme() {
   }
 }
 
+function applyOutputButtons() {
+  for (const button of document.querySelectorAll("#output-group [data-output]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.output === output));
+  }
+}
+
+function setOutput(next) {
+  if (next === output) return;
+  if (output === "browser" && local) {
+    local.control({ action: "stop" }, []).catch(() => {});
+  }
+  output = next;
+  localStorage.setItem(OUTPUT_KEY, next);
+  applyOutputButtons();
+  syncSilence();
+  if (lockActive && output === "device") tryPlaySilence();
+  generation += 1;
+  forceAnchor = true;
+  knownQueueVersion = null;
+  entries = [];
+  poll();
+}
+
+function bindOutput() {
+  applyOutputButtons();
+  for (const button of document.querySelectorAll("#output-group [data-output]")) {
+    button.addEventListener("click", () => setOutput(button.dataset.output));
+  }
+}
+
 function bindSheet() {
   $("open-settings").addEventListener("click", openSettings);
   $("sheet-close").addEventListener("click", () => closeSheet());
@@ -1999,6 +2088,7 @@ function init() {
   bindQueue();
   bindLibrary();
   bindTheme();
+  bindOutput();
   bindSheet();
   bindMix();
   bindRadio();

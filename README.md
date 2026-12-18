@@ -236,7 +236,7 @@ podman run --rm -p 8098:8098 \
   -e BRIDGE_NAVIDROME_URL=http://navidrome:4533 \
   -e BRIDGE_NAVIDROME_USER=... -e BRIDGE_NAVIDROME_PASSWORD=... \
   -e BRIDGE_SECRET=... \
-  ghcr.io/m8-t/navidrome-wiim-bridge:0.16.1
+  ghcr.io/m8-t/navidrome-wiim-bridge:0.17.0
 ```
 
 ### Kubernetes
@@ -337,6 +337,15 @@ pauses while it is on. The switch is in the page's settings and is off by defaul
 The page has four color themes (Dark, Macchiato, Frappe, High contrast), chosen under
 Appearance in the settings. Embedded in an iframe, the parent page can set the theme
 with `postMessage({type: "kiosk-theme", theme: "dark" | "macchiato" | "frappe" | "contrast"})`.
+
+**Playing in the browser:** under Output in the page's settings, "This browser" plays the
+queue in the browser tab instead of on the WiiM. The page then keeps its own queue and
+controls, and the WiiM is left alone. Switching back to WiiM pauses the browser; each output
+keeps its own queue. The browser plays the original file through Navidrome's stream call
+(through the bridge) and preloads the next track, but a short gap between tracks is still
+possible. The queue lives in that browser (local storage) and survives a reload, paused; it
+is not shared between devices. The bridge's play history is not involved: the page reports
+plays to Navidrome itself. Some browsers need a tap on play before sound starts.
 
 **From the remote:** nothing to set up.
 

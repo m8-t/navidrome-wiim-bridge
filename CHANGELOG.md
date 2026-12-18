@@ -8,7 +8,11 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
-## [Unreleased]
+## [0.17.0] - 2026-12-18
+
+### Added
+
+- The remote page can play through the browser instead of the WiiM: an Output setting (WiiM or This browser) in the settings sheet. The browser keeps its own queue, plays the original file through Navidrome's stream call with the next track preloaded, and sends play history to Navidrome. The page's Content-Security-Policy now allows same-origin audio (`media-src 'self' blob:`).
 
 ### Changed
 
