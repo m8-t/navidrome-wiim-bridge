@@ -71,12 +71,19 @@ class FakeNavidrome:
         self.down = False
         self.revoked = False
         self.ping_reply: Any = None
+        self.logins = 0
+        self.valid_token = "tok1"
+        self.native_song_ids = ["a", "gone", "b"]
+        self.grouping_total = 1435
         self.app = web.Application(client_max_size=16 * 1024 * 1024)
         for path in ("/rest/ping", "/rest/ping.view"):
             self.app.router.add_get(path, self.ping)
         self.app.router.add_get("/rest/getSong", self.get_song)
         self.app.router.add_get("/rest/scrobble", self.scrobble)
         self.app.router.add_get("/rest/stream", self.stream)
+        self.app.router.add_post("/auth/login", self.native_login)
+        self.app.router.add_get("/api/tag", self.native_tags)
+        self.app.router.add_get("/api/song", self.native_songs)
         self.app.router.add_route("*", "/api/thing", self.thing)
         self.app.router.add_get("/echo/{tail:.*}", self.echo)
         self.app.router.add_get("/gz", self.gz)
@@ -126,6 +133,38 @@ class FakeNavidrome:
         if song_id in ("a", "b"):
             return web.json_response(self.envelope("ok", song=song(song_id)))
         return web.json_response(self.envelope("failed"))
+
+    async def native_login(self, request: web.Request) -> web.Response:
+        await self._record(request)
+        self.logins += 1
+        body = await request.json()
+        if body != {"username": "dan", "password": "pw"}:
+            return web.json_response({"error": "bad"}, status=401)
+        self.valid_token = f"tok{self.logins}"
+        return web.json_response({"token": self.valid_token})
+
+    def native_authorized(self, request: web.Request) -> bool:
+        return request.headers.get("x-nd-authorization") == f"Bearer {self.valid_token}"
+
+    async def native_tags(self, request: web.Request) -> web.Response:
+        await self._record(request)
+        if not self.native_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        tags = [
+            {"id": "t0", "tagName": "grouping", "tagValue": "Live"},
+            {"id": "t1", "tagName": "grouping", "tagValue": "Instrumental"},
+            {"id": "t2", "tagName": "genre", "tagValue": "Other"},
+        ]
+        return web.json_response(tags)
+
+    async def native_songs(self, request: web.Request) -> web.Response:
+        await self._record(request)
+        if not self.native_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        ids = self.native_song_ids[: int(request.query["_end"]) - int(request.query["_start"])]
+        return web.json_response(
+            [{"id": i} for i in ids], headers={"X-Total-Count": str(self.grouping_total)}
+        )
 
     async def scrobble(self, request: web.Request) -> web.Response:
         await self._record(request)
@@ -229,6 +268,62 @@ def test_get_song() -> None:
         assert first["query"]["id"] == "a"
         assert first["query"]["s"] == "abcd"
         assert first["headers"]["Accept-Encoding"] == "identity"
+
+    with_client(scenario)
+
+
+def test_random_songs_by_grouping_maps_ids_through_get_song() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        songs = await client.get_random_songs_by_grouping(3, "instrumental")
+        assert songs == [song("a"), song("b")]
+        assert fake.logins == 1
+        tag, native = [r for r in fake.requests if r["path"].startswith("/api/")]
+        assert tag["query"]["tag_name"] == "grouping"
+        assert tag["headers"]["x-nd-authorization"] == "Bearer tok1"
+        assert native["query"] == {"grouping": "t1", "_sort": "random", "_start": "0", "_end": "3"}
+        await client.get_random_songs_by_grouping(3, "Instrumental")
+        assert fake.count("/api/tag") == 1
+        assert fake.logins == 1
+
+    with_client(scenario)
+
+
+def test_native_401_logs_in_again_once_and_retries() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        assert await client.count_songs_by_grouping("Instrumental") == 1435
+        fake.valid_token = "rotated"
+        fake.logins = 10
+        assert await client.get_random_songs_by_grouping(2, "Instrumental") == [song("a")]
+        assert fake.logins == 11
+        assert fake.count("/auth/login") == 2
+
+    with_client(scenario)
+
+
+def test_native_login_failure_raises() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        client._password = "wrong"
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await client.count_songs_by_grouping("Instrumental")
+
+    with_client(scenario)
+
+
+def test_unknown_grouping_gives_nothing() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        assert await client.get_random_songs_by_grouping(5, "Nope") == []
+        assert await client.count_songs_by_grouping("Nope") == 0
+        assert await client.count_songs_by_grouping("Other") == 0
+        assert fake.count("/api/song") == 0
+
+    with_client(scenario)
+
+
+def test_count_songs_by_grouping_reads_the_total_header() -> None:
+    async def scenario(client: NavidromeClient, fake: FakeNavidrome) -> None:
+        assert await client.count_songs_by_grouping("Instrumental") == 1435
+        last = fake.requests[-1]
+        assert (last["query"]["_start"], last["query"]["_end"]) == ("0", "1")
 
     with_client(scenario)
 

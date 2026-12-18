@@ -8,6 +8,17 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.16.0] - 2026-12-18
+
+### Added
+
+- The Instrumental radio bucket now also plays tracks tagged `GROUPING=Instrumental`, not only those with an instrumental genre. `BRIDGE_RADIO_INSTRUMENTAL_GROUPING` changes the tag value; empty turns this off.
+
+### Changed
+
+- With the Instrumental bucket selected, the skip-instrumentals switch no longer skips grouped tracks. With other buckets selected it skips them by grouping as well as by title.
+- When grouped tracks exist, they replace the raw instrumental genres as the source of the Instrumental bucket, so a handful of genre-tagged tracks no longer fill half of every round.
+
 ## [0.15.3] - 2026-12-16
 
 ### Changed

@@ -65,6 +65,7 @@ class BridgeConfig:
     radio_state_path: Path | None = None
     radio_stream_url: str | None = None
     radio_format: str = "raw"
+    radio_instrumental_grouping: str = "Instrumental"
 
 
 def stream_url(config: BridgeConfig, song_id: str) -> str:
@@ -90,6 +91,8 @@ class NavidromeClient:
         self._clock = clock
         self._verified: dict[tuple[str | None, ...], float] = {}
         self._reachable = True
+        self._native_token: str | None = None
+        self._tag_ids: dict[str, str] = {}
 
     async def _get_json(self, path: str, params: Mapping[str, str]) -> Any:
         async with self._session.get(
@@ -125,6 +128,99 @@ class NavidromeClient:
         body = await self._ok_body("/rest/getRandomSongs", params)
         songs = (body.get("randomSongs") or {}).get("song") or []
         return [s for s in songs if isinstance(s, dict) and "id" in s]
+
+    async def _native_login(self) -> str:
+        async with self._session.post(
+            f"{self._url}/auth/login",
+            json={"username": self._user, "password": self._password},
+            headers=UPSTREAM_HEADERS,
+        ) as resp:
+            text = await resp.text(errors="replace")
+            status = resp.status
+        if status != 200:
+            raise aiohttp.ClientPayloadError(f"native login failed ({status})")
+        try:
+            token = json.loads(text)["token"]
+        except (ValueError, KeyError, TypeError):
+            token = None
+        if not isinstance(token, str) or not token:
+            raise aiohttp.ClientPayloadError("unusable reply")
+        self._native_token = token
+        return token
+
+    async def _native_get(
+        self, path: str, params: Mapping[str, str]
+    ) -> tuple[list[Any], int | None]:
+        for attempt in range(2):
+            token = self._native_token or await self._native_login()
+            headers = UPSTREAM_HEADERS | {"x-nd-authorization": f"Bearer {token}"}
+            async with self._session.get(
+                f"{self._url}{path}", params=params, headers=headers
+            ) as resp:
+                text = await resp.text(errors="replace")
+                status = resp.status
+                total = resp.headers.get("X-Total-Count")
+            if status == 401 and attempt == 0:
+                self._native_token = None
+                continue
+            if status != 200:
+                raise aiohttp.ClientPayloadError(f"native call failed ({status})")
+            try:
+                items = json.loads(text)
+            except ValueError:
+                items = None
+            if not isinstance(items, list):
+                raise aiohttp.ClientPayloadError("unusable reply")
+            return items, int(total) if total is not None and total.isdigit() else None
+        raise aiohttp.ClientPayloadError("unusable reply")
+
+    async def _grouping_tag_id(self, grouping: str) -> str | None:
+        key = grouping.casefold()
+        if key in self._tag_ids:
+            return self._tag_ids[key]
+        tags, _ = await self._native_get(
+            "/api/tag", {"tag_name": "grouping", "_start": "0", "_end": "500"}
+        )
+        for tag in tags:
+            if (
+                isinstance(tag, dict)
+                and tag.get("tagName") == "grouping"
+                and isinstance(tag.get("tagValue"), str)
+                and tag["tagValue"].casefold() == key
+                and isinstance(tag.get("id"), str)
+            ):
+                self._tag_ids[key] = tag["id"]
+                return str(tag["id"])
+        return None
+
+    async def get_random_songs_by_grouping(self, size: int, grouping: str) -> list[dict[str, Any]]:
+        tag_id = await self._grouping_tag_id(grouping)
+        if tag_id is None:
+            return []
+        items, _ = await self._native_get(
+            "/api/song",
+            {"grouping": tag_id, "_sort": "random", "_start": "0", "_end": str(size)},
+        )
+        ids = [i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+        limit = asyncio.Semaphore(8)
+
+        async def convert(song_id: str) -> Mapping[str, Any] | None:
+            async with limit:
+                return await self.get_song(song_id)
+
+        songs = await asyncio.gather(*(convert(i) for i in ids))
+        return [dict(s) for s in songs if s is not None and "id" in s]
+
+    async def count_songs_by_grouping(self, grouping: str) -> int:
+        tag_id = await self._grouping_tag_id(grouping)
+        if tag_id is None:
+            return 0
+        _, total = await self._native_get(
+            "/api/song", {"grouping": tag_id, "_start": "0", "_end": "1"}
+        )
+        if total is None:
+            raise aiohttp.ClientPayloadError("unusable reply")
+        return total
 
     async def get_genres(self) -> list[Any]:
         params = subsonic_params(self._user, self._password, self._salt)
@@ -309,7 +405,20 @@ def add_radio(
     async def genres() -> list[Any]:
         return await app[NAVIDROME_KEY].get_genres()
 
-    radio = Radio(random_songs, genres, config.radio_state_path)
+    async def grouped_songs(size: int, grouping: str) -> list[dict[str, Any]]:
+        return await app[NAVIDROME_KEY].get_random_songs_by_grouping(size, grouping)
+
+    async def grouped_count(grouping: str) -> int:
+        return await app[NAVIDROME_KEY].count_songs_by_grouping(grouping)
+
+    radio = Radio(
+        random_songs,
+        genres,
+        config.radio_state_path,
+        fetch_by_grouping=grouped_songs,
+        count_by_grouping=grouped_count,
+        instrumental_grouping=config.radio_instrumental_grouping,
+    )
     add_radio_routes(
         app,
         RadioConfig(config.radio_token, config.radio_format, config.radio_stream_url),

@@ -24,6 +24,7 @@ from bridge.radio import (
     RadioSettings,
     SettingsError,
     annotate_line,
+    is_instrumental,
     load_settings,
     parse_settings,
     save_settings,
@@ -745,6 +746,260 @@ def test_filters_apply_to_the_buffer() -> None:
         titles = {s["title"] for s in radio._buffer}
         assert "Intro" not in titles
         assert "Real (Instrumental)" not in titles
+        await radio.close()
+
+    run(go())
+
+
+# instrumental grouping
+
+
+class Grouped:
+    def __init__(self, count: int = 100, size: int = 30) -> None:
+        self.count = count
+        self.size = size
+        self.fetches: list[tuple[int, str]] = []
+        self.fail_fetch = False
+        self.fail_count = False
+
+    async def fetch(self, size: int, grouping: str) -> list[dict[str, Any]]:
+        self.fetches.append((size, grouping))
+        if self.fail_fetch:
+            raise ConnectionError("down")
+        base = 1000 * len(self.fetches)
+        return [make_song(base + i, genre="grouped") for i in range(min(size, self.size))]
+
+    async def counter(self, grouping: str) -> int:
+        if self.fail_count:
+            raise ConnectionError("down")
+        return self.count
+
+
+def grouped_radio(
+    lib: Library, grouped: Grouped, genres: list[Any] | None = None, **kwargs: Any
+) -> Radio:
+    async def fetch_genres() -> list[Any]:
+        return GENRES if genres is None else genres
+
+    kwargs.setdefault("wait", 1)
+    return Radio(
+        lib.random,
+        fetch_genres,
+        None,
+        fetch_by_grouping=grouped.fetch,
+        count_by_grouping=grouped.counter,
+        **kwargs,
+    )
+
+
+def test_bucket_list_has_instrumental_from_the_grouping_count() -> None:
+    async def go() -> None:
+        radio = grouped_radio(Library(10), Grouped(count=15))
+        buckets = await radio.available_buckets()
+        assert {"name": "Instrumental", "songCount": 15} in buckets
+        counts = [b["songCount"] for b in buckets]
+        assert counts == sorted(counts, reverse=True)
+
+    run(go())
+
+
+def test_bucket_song_count_is_the_larger_of_both() -> None:
+    async def go() -> None:
+        genres = [{"value": "Instrumental", "songCount": 50}]
+        small = grouped_radio(Library(10), Grouped(count=15), genres)
+        assert await small.available_buckets() == [{"name": "Instrumental", "songCount": 50}]
+        big = grouped_radio(Library(10), Grouped(count=80), genres)
+        assert await big.available_buckets() == [{"name": "Instrumental", "songCount": 80}]
+
+    run(go())
+
+
+def test_other_stays_last_with_the_grouping_bucket() -> None:
+    async def go() -> None:
+        genres = [{"value": "Polka", "songCount": 500}, {"value": "Rock", "songCount": 5}]
+        radio = grouped_radio(Library(10), Grouped(count=100), genres)
+        names = [b["name"] for b in await radio.available_buckets()]
+        assert names == ["Instrumental", "Rock", "Other"]
+
+    run(go())
+
+
+def test_count_failure_falls_back_to_genres_with_one_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def go() -> None:
+        grouped = Grouped()
+        grouped.fail_count = True
+        radio = grouped_radio(Library(10), grouped)
+        with caplog.at_level(logging.WARNING, logger="bridge.radio"):
+            buckets = await radio.available_buckets()
+            await radio.available_buckets()
+        assert [b["name"] for b in buckets] == ["Rock", "Hip Hop", "Jazz"]
+        assert len([r for r in caplog.records if "grouping" in r.getMessage()]) == 1
+
+    run(go())
+
+
+def test_grouping_count_is_cached_with_the_genres() -> None:
+    async def go() -> None:
+        now = [0.0]
+        grouped = Grouped(count=7)
+        radio = grouped_radio(Library(10), grouped, clock=lambda: now[0])
+        await radio.available_buckets()
+        grouped.count = 9
+        await radio.available_buckets()
+        assert (await radio.available_buckets())[0]["songCount"] == 30
+        now[0] = 601
+        assert {"name": "Instrumental", "songCount": 9} in await radio.available_buckets()
+
+    run(go())
+
+
+def test_instrumental_only_selection_uses_the_grouping_source() -> None:
+    async def go() -> None:
+        lib, grouped = Library(10), Grouped()
+        radio = grouped_radio(lib, grouped)
+        await radio.update(RadioSettings(("Instrumental",), True, True))
+        song = await radio.next_song()
+        assert song is not None and song["genre"] == "grouped"
+        assert grouped.fetches[0] == (50, "Instrumental")
+        assert lib.calls == []
+        await radio.close()
+
+    run(go())
+
+
+def test_instrumental_plus_another_bucket_calls_both_sources() -> None:
+    async def go() -> None:
+        lib, grouped = Library(1000, step=50), Grouped()
+        radio = grouped_radio(lib, grouped)
+        await radio.update(RadioSettings(("Instrumental", "Rock"), True, True))
+        assert await radio.next_song() is not None
+        assert [g for _, g in lib.calls] == ["Rock"]
+        assert grouped.fetches
+        assert {s["genre"] for s in radio._buffer} == {"Rock", "grouped"}
+        await radio.close()
+
+    run(go())
+
+
+def test_genre_targets_of_the_instrumental_bucket_stay_without_grouped_songs() -> None:
+    async def go() -> None:
+        lib, grouped = Library(1000, step=50), Grouped(count=0, size=0)
+        radio = grouped_radio(lib, grouped, [{"value": "Instrumental", "songCount": 5}])
+        await radio.update(RadioSettings(("Instrumental",), True, True))
+        await radio.next_song()
+        assert [g for _, g in lib.calls] == ["Instrumental"]
+        assert grouped.fetches
+
+    run(go())
+
+
+def test_grouped_songs_replace_the_instrumental_genre_targets() -> None:
+    async def go() -> None:
+        lib, grouped = Library(1000, step=50), Grouped()
+        genres = [{"value": "Instrumental", "songCount": 5}, {"value": "Rock", "songCount": 9}]
+        radio = grouped_radio(lib, grouped, genres)
+        await radio.update(RadioSettings(("Instrumental", "Rock"), True, True))
+        await radio.next_song()
+        assert [g for _, g in lib.calls] == ["Rock"]
+        assert grouped.fetches
+
+    run(go())
+
+
+def test_grouping_failure_with_a_working_genre_target_still_refills() -> None:
+    async def go() -> None:
+        lib, grouped = Library(1000, step=50), Grouped()
+        grouped.fail_fetch = True
+        radio = grouped_radio(lib, grouped)
+        await radio.update(RadioSettings(("Instrumental", "Rock"), True, True))
+        song = await radio.next_song()
+        assert song is not None and song["genre"] == "Rock"
+        await radio.close()
+
+    run(go())
+
+
+def test_refill_fails_when_every_target_failed() -> None:
+    async def go() -> None:
+        grouped = Grouped()
+        grouped.fail_fetch = True
+        radio = grouped_radio(Library(10), grouped)
+        await radio.update(RadioSettings(("Instrumental",), True, True))
+        assert await radio._refill_once() is False
+        assert len(radio._buffer) == 0
+        await radio.close()
+
+    run(go())
+
+
+def test_disabled_grouping_behaves_as_before() -> None:
+    async def go() -> None:
+        grouped = Grouped()
+        lib = Library(10)
+        radio = grouped_radio(lib, grouped, instrumental_grouping="")
+        assert "Instrumental" not in [b["name"] for b in await radio.available_buckets()]
+        await radio.update(RadioSettings(("Instrumental",), True, True))
+        assert await radio._refill_once() is False
+        assert grouped.fetches == []
+        assert lib.calls == []
+        await radio.close()
+
+    run(go())
+
+
+def test_is_instrumental_checks_groupings_and_title() -> None:
+    assert is_instrumental({"title": "x", "groupings": ["instrumental"]})
+    assert is_instrumental({"title": "x", "groupings": ["Live", "INSTRUMENTAL"]})
+    assert not is_instrumental({"title": "x", "groupings": ["Live"]})
+    assert not is_instrumental({"title": "x", "groupings": ["Other"]}, "Live")
+    assert is_instrumental({"title": "x", "groupings": ["Live"]}, "live")
+    for odd in (None, "Instrumental", 5, {"a": "Instrumental"}):
+        assert not is_instrumental({"title": "x", "groupings": odd})
+    assert not is_instrumental({"title": "x"})
+    assert not is_instrumental({"title": "x", "groupings": ["Instrumental"]}, "")
+    assert is_instrumental({"title": "Song (Instrumental)"})
+    assert is_instrumental({"title": "Song (Instrumental)", "groupings": None})
+    assert not is_instrumental(None)
+
+
+def test_skip_switch_keeps_grouped_songs_when_instrumental_is_selected() -> None:
+    async def go() -> None:
+        grouped = Grouped()
+        radio = grouped_radio(Library(10), grouped)
+
+        async def tagged(size: int, grouping: str) -> list[dict[str, Any]]:
+            return [make_song(n, groupings=["Instrumental"]) for n in range(100, 120)]
+
+        radio._fetch_by_grouping = tagged
+        await radio.update(RadioSettings(("Instrumental",), True, True))
+        await radio.next_song()
+        assert len(radio._buffer) >= 19
+        await radio.close()
+
+    run(go())
+
+
+def test_skip_switch_skips_grouped_songs_for_other_buckets() -> None:
+    async def go() -> None:
+        async def random(size: int, genre: str | None) -> list[dict[str, Any]]:
+            return [
+                make_song(1, groupings=["Instrumental"]),
+                make_song(2, groupings=[]),
+                make_song(3),
+                *[make_song(n) for n in range(10, 70)],
+            ]
+
+        async def genres() -> list[Any]:
+            return GENRES
+
+        radio = Radio(random, genres, None, wait=1, fetch_by_grouping=Grouped().fetch)
+        await radio.update(RadioSettings(("Rock",), True, True))
+        await radio.next_song()
+        ids = {s["id"] for s in radio._buffer}
+        assert "s1" not in ids
+        assert {"s2", "s3"} & ids
         await radio.close()
 
     run(go())

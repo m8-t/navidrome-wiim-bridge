@@ -62,6 +62,7 @@ GENRE_BUCKETS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 BUCKET_NAMES = tuple(name for name, _ in GENRE_BUCKETS)
+INSTRUMENTAL_BUCKET = "Instrumental"
 
 # [^\W_] is a letter or number, the counterpart of \p{L}\p{N}
 _NOT_ALNUM_RE = re.compile(r"[\W_]+")
@@ -155,8 +156,15 @@ def is_interlude(song: Any) -> bool:
     return duration is None or duration < MIX_KEYWORD_MAX_SECONDS
 
 
-def is_instrumental(song: Any) -> bool:
-    title = song.get("title") if isinstance(song, Mapping) else None
+def is_instrumental(song: Any, grouping: str = INSTRUMENTAL_BUCKET) -> bool:
+    if not isinstance(song, Mapping):
+        return False
+    groupings = song.get("groupings")
+    if grouping and isinstance(groupings, list):
+        wanted = grouping.casefold()
+        if any(isinstance(g, str) and g.casefold() == wanted for g in groupings):
+            return True
+    title = song.get("title")
     return isinstance(title, str) and INSTRUMENTAL_RE.search(title) is not None
 
 
@@ -202,6 +210,7 @@ async def collect_mix(
     skip_interludes: bool = False,
     skip_instrumentals: bool = False,
     rng: Rng = random.random,
+    instrumental_grouping: str = INSTRUMENTAL_BUCKET,
 ) -> tuple[list[Song], bool]:
     first = await fetch_round()
     if not skip_interludes and not skip_instrumentals:
@@ -223,7 +232,7 @@ async def collect_mix(
                 seen.add(key)
                 fresh += 1
                 if not (skip_interludes and is_interlude(song)) and not (
-                    skip_instrumentals and is_instrumental(song)
+                    skip_instrumentals and is_instrumental(song, instrumental_grouping)
                 ):
                     kept[i].append(song)
                     total += 1
@@ -323,8 +332,15 @@ class Radio:
         grant_ttl: float = 6 * 3600,
         genres_ttl: float = 600,
         wait: float | None = None,
+        fetch_by_grouping: Callable[[int, str], Awaitable[list[Song]]] | None = None,
+        count_by_grouping: Callable[[str], Awaitable[int]] | None = None,
+        instrumental_grouping: str = INSTRUMENTAL_BUCKET,
     ) -> None:
         self._fetch_random = fetch_random
+        self._fetch_by_grouping = fetch_by_grouping
+        self._count_by_grouping = count_by_grouping
+        self._grouping = instrumental_grouping
+        self._grouping_count = 0
         self._fetch_genres = fetch_genres
         self._state_path = state_path
         self._rng = rng
@@ -346,6 +362,10 @@ class Radio:
         self._ready = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._genres: tuple[float, dict[str, list[str]], list[dict[str, Any]]] | None = None
+
+    @property
+    def _grouping_enabled(self) -> bool:
+        return bool(self._grouping) and self._fetch_by_grouping is not None
 
     def start(self) -> None:
         self._kick()
@@ -377,6 +397,7 @@ class Radio:
             return cached[1], cached[2]
         try:
             buckets = bucket_genres(await self._fetch_genres())
+            await self._add_grouping_bucket(buckets)
         except Exception:
             if cached is None:
                 raise
@@ -386,6 +407,24 @@ class Radio:
         self._genres = (self._clock(), table, buckets)
         return table, buckets
 
+    async def _add_grouping_bucket(self, buckets: list[dict[str, Any]]) -> None:
+        if not self._grouping_enabled or self._count_by_grouping is None:
+            return
+        try:
+            count = await self._count_by_grouping(self._grouping)
+        except Exception as exc:
+            logger.warning("could not count the grouping songs: %s", str(exc) or type(exc).__name__)
+            return
+        self._grouping_count = max(0, count)
+        if count <= 0:
+            return
+        existing = next((b for b in buckets if b["name"] == INSTRUMENTAL_BUCKET), None)
+        if existing is None:
+            buckets.append({"name": INSTRUMENTAL_BUCKET, "genres": [], "songCount": count})
+        else:
+            existing["songCount"] = max(existing["songCount"], count)
+        buckets.sort(key=lambda b: (b["name"] == "Other", -b["songCount"]))
+
     async def available_buckets(self) -> list[dict[str, Any]]:
         try:
             _, buckets = await self._buckets()
@@ -394,17 +433,22 @@ class Radio:
             return []
         return [{"name": b["name"], "songCount": b["songCount"]} for b in buckets]
 
+    def _uses_grouping(self, settings: RadioSettings) -> bool:
+        return self._grouping_enabled and INSTRUMENTAL_BUCKET in settings.buckets
+
     async def _genre_targets(self, settings: RadioSettings) -> list[str | None]:
         if not settings.buckets:
             return [None]
         table, _ = await self._buckets()
+        # the few songs with an Instrumental genre would otherwise get half of every round
+        grouping_serves = self._uses_grouping(settings) and self._grouping_count > 0
         targets = [
             genre
             for name in settings.buckets
-            if name in table
+            if name in table and not (name == INSTRUMENTAL_BUCKET and grouping_serves)
             for genre in bucket_fetch_genres({"genres": table[name]})
         ]
-        if not targets:
+        if not targets and not self._uses_grouping(settings):
             raise RadioError("none of the selected buckets exist in the library")
         return targets
 
@@ -413,18 +457,32 @@ class Radio:
         settings = self.settings
         try:
             targets = await self._genre_targets(settings)
+            grouped = self._uses_grouping(settings) and self._fetch_by_grouping is not None
+            fetch_grouped = self._fetch_by_grouping
 
             async def fetch_round() -> list[list[Song]]:
-                return list(
-                    await asyncio.gather(*(self._fetch_random(self._batch, g) for g in targets))
-                )
+                jobs = [self._fetch_random(self._batch, g) for g in targets]
+                if not grouped or fetch_grouped is None:
+                    return list(await asyncio.gather(*jobs))
+                jobs.append(fetch_grouped(self._batch, self._grouping))
+                results = await asyncio.gather(*jobs, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(result, Exception):
+                        raise result
+                failed = [r for r in results if isinstance(r, Exception)]
+                if len(failed) == len(results):
+                    raise failed[0]
+                for exc in failed:
+                    logger.warning("radio fetch failed: %s", str(exc) or type(exc).__name__)
+                return [[] if isinstance(r, Exception) else list(r) for r in results]
 
             songs, _ = await collect_mix(
                 fetch_round,
                 self._batch,
                 settings.skip_interludes,
-                settings.skip_instrumentals,
+                settings.skip_instrumentals and not grouped,
                 self._rng,
+                self._grouping,
             )
         except asyncio.CancelledError:
             raise

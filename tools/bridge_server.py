@@ -38,6 +38,7 @@ DEFAULT_PORT = 8098
 DEFAULT_MAX_VOLUME = 100
 DEFAULT_QUEUE_NAME = "bridge"
 DEFAULT_RADIO_FORMAT = "raw"
+DEFAULT_RADIO_GROUPING = "Instrumental"
 TRUE_VALUES = frozenset({"true", "1", "yes"})
 FALSE_VALUES = frozenset({"false", "0", "no"})
 
@@ -62,6 +63,7 @@ class Settings:
     radio_state_path: Path | None = None
     radio_stream_url: str | None = None
     radio_format: str = DEFAULT_RADIO_FORMAT
+    radio_instrumental_grouping: str = DEFAULT_RADIO_GROUPING
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -286,6 +288,9 @@ def resolve_settings(args: argparse.Namespace, environ: Mapping[str, str]) -> Se
         radio_format=_string(
             args.radio_format, environ, "BRIDGE_RADIO_FORMAT", DEFAULT_RADIO_FORMAT
         ),
+        radio_instrumental_grouping=environ.get(
+            "BRIDGE_RADIO_INSTRUMENTAL_GROUPING", DEFAULT_RADIO_GROUPING
+        ).strip(),
     )
 
 
@@ -407,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
         radio_state_path=settings.radio_state_path,
         radio_stream_url=settings.radio_stream_url,
         radio_format=settings.radio_format,
+        radio_instrumental_grouping=settings.radio_instrumental_grouping,
     )
     web.run_app(
         make_app_factory(config)(),
