@@ -8,6 +8,12 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [Unreleased]
+
+### Changed
+
+- A missing radio settings file is logged as info, not as a warning: it only means no radio setting has been saved yet.
+
 ## [0.16.1] - 2026-12-18
 
 ### Added

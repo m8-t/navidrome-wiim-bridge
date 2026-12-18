@@ -299,7 +299,7 @@ def load_settings(path: Path | None) -> RadioSettings:
         data = json.loads(path.read_text(encoding="utf-8"))
         return parse_settings(data, defaults, None)
     except FileNotFoundError:
-        logger.warning("radio settings file %s not found, using defaults", path)
+        logger.info("no saved radio settings at %s yet, using defaults", path)
     except (OSError, ValueError) as exc:
         logger.warning("radio settings file %s is unusable (%s), using defaults", path, exc)
     return defaults
