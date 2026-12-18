@@ -236,7 +236,7 @@ podman run --rm -p 8098:8098 \
   -e BRIDGE_NAVIDROME_URL=http://navidrome:4533 \
   -e BRIDGE_NAVIDROME_USER=... -e BRIDGE_NAVIDROME_PASSWORD=... \
   -e BRIDGE_SECRET=... \
-  ghcr.io/m8-t/navidrome-wiim-bridge:0.17.0
+  ghcr.io/m8-t/navidrome-wiim-bridge:0.18.0
 ```
 
 ### Kubernetes
@@ -346,6 +346,13 @@ keeps its own queue. The browser plays the original file through Navidrome's str
 possible. The queue lives in that browser (local storage) and survives a reload, paused; it
 is not shared between devices. The bridge's play history is not involved: the page reports
 plays to Navidrome itself. Some browsers need a tap on play before sound starts.
+
+Under Output, "Even out volume" (on by default) levels loud and quiet albums in the browser.
+It is a slow automatic gain (up to 12 dB either way) that follows the loudness of what is
+playing, ignores silence and fades, and is followed by a limiter so it cannot clip. The gain
+it settles on is remembered per track in that browser and used as the starting point the next
+time the track plays. It only applies to the "This browser" output, not to the WiiM, and the
+volume slider still works after it.
 
 **From the remote:** nothing to set up.
 

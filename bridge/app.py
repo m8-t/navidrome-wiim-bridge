@@ -417,7 +417,7 @@ _YEAR_RE = re.compile(r"[0-9]{4}")
 REMOTE_DIR = Path(__file__).resolve().parent / "remote"
 REMOTE_FILES = (
     "index.html", "remote.css", "remote.js", "logic.js", "md5.js", "theme-boot.js",
-    "localplayer.js",
+    "localplayer.js", "leveller.js",
 )
 REMOTE_HEADERS = {
     "Cache-Control": "no-cache",

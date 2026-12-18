@@ -61,6 +61,7 @@ function harness(options = {}) {
     },
   };
   const jukebox = createLocalJukebox({
+    leveller: options.leveller,
     createAudio: () => {
       const audio = fakeAudio(`a${audios.length}`);
       audios.push(audio);
@@ -696,4 +697,104 @@ test("destroy pauses and silences the audio", async () => {
   const changes = h.changes;
   a.fire("ended");
   assert.equal(h.changes, changes);
+});
+
+function fakeLeveller(available = true) {
+  const calls = [];
+  const rec = (name) => (...args) => { calls.push([name, ...args]); };
+  return {
+    available,
+    calls,
+    attach: rec("attach"),
+    trackStarted: rec("trackStarted"),
+    trackEnded: rec("trackEnded"),
+    setVolume: rec("setVolume"),
+    setMuted: rec("setMuted"),
+    resume: rec("resume"),
+  };
+}
+
+const names = (leveller, ...wanted) => leveller.calls.filter((c) => wanted.includes(c[0]));
+
+test("leveller: elements attached once, volume goes to the leveller", async () => {
+  const leveller = fakeLeveller();
+  const h = harness({ leveller });
+  assert.deepEqual(names(leveller, "attach").map((c) => c[1]), h.audios);
+  assert.equal(h.audios.length, 2);
+  await h.queue(2);
+  await h.run("setGain", { gain: 0.3 });
+  await h.run("setMute", { mute: true });
+  for (const audio of h.audios) {
+    assert.equal(audio.volume, 1);
+    assert.equal(audio.muted, false);
+  }
+  assert.deepEqual(names(leveller, "setVolume").at(-1), ["setVolume", 0.3]);
+  assert.deepEqual(names(leveller, "setMuted").at(-1), ["setMuted", true]);
+  await h.run("start");
+  assert.equal(names(leveller, "attach").length, 2);
+});
+
+test("leveller: resume on start and on a playing skip", async () => {
+  const leveller = fakeLeveller();
+  const h = harness({ leveller });
+  await h.queue(3);
+  await h.run("start");
+  assert.equal(names(leveller, "resume").length, 1);
+  await h.run("skip", { index: 2 });
+  assert.equal(names(leveller, "resume").length, 2);
+});
+
+test("leveller: trackStarted and trackEnded across natural change and skip", async () => {
+  const leveller = fakeLeveller();
+  const h = harness({ leveller });
+  await h.queue(3);
+  await h.run("start");
+  const seq = () => names(leveller, "trackStarted", "trackEnded").map((c) => c.join(":"));
+  assert.deepEqual(seq(), []);
+  const first = h.audios.find((a) => a.src);
+  first.fire("playing");
+  assert.deepEqual(seq(), ["trackStarted:id0"]);
+  first.fire("playing");
+  assert.deepEqual(seq(), ["trackStarted:id0"]);
+  first.fire("ended");
+  const second = h.audios.find((a) => a.src && a !== first);
+  assert.deepEqual(seq(), ["trackStarted:id0", "trackEnded:id0"]);
+  second.fire("playing");
+  await h.run("skip", { index: 0 });
+  assert.deepEqual(seq(), [
+    "trackStarted:id0", "trackEnded:id0", "trackStarted:id1", "trackEnded:id1",
+  ]);
+  h.audios.find((a) => a.src).fire("playing");
+  await h.run("stop");
+  await h.run("clear");
+  assert.deepEqual(seq().slice(-2), ["trackStarted:id0", "trackEnded:id0"]);
+});
+
+test("leveller: errors end the track", async () => {
+  const leveller = fakeLeveller();
+  const h = harness({ leveller });
+  await h.queue(3);
+  await h.run("start");
+  const a = h.audios.find((x) => x.src);
+  a.fire("playing");
+  a.fire("error");
+  assert.deepEqual(names(leveller, "trackEnded"), [["trackEnded", "id0"]]);
+});
+
+test("unavailable leveller keeps the old volume behaviour", async () => {
+  for (const leveller of [undefined, fakeLeveller(false)]) {
+    const h = harness({ leveller });
+    await h.queue(2);
+    await h.run("setGain", { gain: 0.3 });
+    await h.run("setMute", { mute: true });
+    for (const audio of h.audios) {
+      assert.equal(audio.volume, 0.3);
+      assert.equal(audio.muted, true);
+    }
+    await h.run("start");
+    h.audios.find((a) => a.src).fire("playing");
+    if (leveller) {
+      assert.deepEqual(names(leveller, "setVolume", "setMuted", "trackStarted", "resume"), []);
+    }
+  }
 });

@@ -8,11 +8,13 @@ import {
   THEME_COLORS, loadTheme, saveTheme, isTheme, parseThemeMessage,
 } from "./logic.js";
 import { createLocalJukebox } from "./localplayer.js";
+import { createLeveller } from "./leveller.js";
 
 const STORAGE_KEY = "wiimRemoteAuth";
 const LOCK_KEY = "wiimRemoteLockControls";
 const MIX_KEY = "wiimRemoteRandomMix";
 const OUTPUT_KEY = "remote.output";
+const LEVEL_KEY = "remote.levelVolume";
 const MIX_COUNTS = [100, 250, 500];
 const MIX_HEAD_CALLS = 3;
 const POLL_MS = 1500;
@@ -95,6 +97,7 @@ let lockActive = false;
 let silentAudio = null;
 let output = loadOutput();
 let local = null;
+let leveller = null;
 let silentUrl = null;
 let audioPrimed = false;
 let needGesture = false;
@@ -195,9 +198,20 @@ async function songById(id) {
   return body.song;
 }
 
+const levelPreferred = () => localStorage.getItem(LEVEL_KEY) !== "0";
+
 function localJukebox() {
   if (!local) {
+    leveller = createLeveller({
+      AudioContextClass: window.AudioContext || window.webkitAudioContext,
+      storage: localStorage,
+      now: () => Date.now(),
+      setInterval: (fn, ms) => window.setInterval(fn, ms),
+      clearInterval: (id) => window.clearInterval(id),
+    });
+    leveller.setEnabled(levelPreferred());
     local = createLocalJukebox({
+      leveller,
       createAudio: () => {
         const audio = new Audio();
         audio.preload = "auto";
@@ -222,6 +236,8 @@ function destroyLocal() {
   if (!local) return;
   local.destroy();
   local = null;
+  if (leveller) leveller.destroy();
+  leveller = null;
 }
 
 function jukebox(call) {
@@ -1961,7 +1977,14 @@ function bindTheme() {
   }
 }
 
+function applyLevelSwitch() {
+  const sw = $("level-switch");
+  sw.checked = levelPreferred();
+  sw.disabled = output !== "browser";
+}
+
 function applyOutputButtons() {
+  applyLevelSwitch();
   for (const button of document.querySelectorAll("#output-group [data-output]")) {
     button.setAttribute("aria-pressed", String(button.dataset.output === output));
   }
@@ -1985,6 +2008,11 @@ function setOutput(next) {
 }
 
 function bindOutput() {
+  $("level-switch").addEventListener("change", (event) => {
+    if (event.target.checked) localStorage.removeItem(LEVEL_KEY);
+    else localStorage.setItem(LEVEL_KEY, "0");
+    if (leveller) leveller.setEnabled(levelPreferred());
+  });
   applyOutputButtons();
   for (const button of document.querySelectorAll("#output-group [data-output]")) {
     button.addEventListener("click", () => setOutput(button.dataset.output));

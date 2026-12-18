@@ -45,6 +45,8 @@ const clearSrc = (audio) => {
 export function createLocalJukebox(deps) {
   const { createAudio, streamUrl, getSong, scrobble, storage, now, random, onChange } = deps;
   const notify = deps.notify || (() => {});
+  const leveller = deps.leveller || null;
+  const levelling = () => leveller !== null && leveller.available !== false;
 
   let ids = [];
   let keys = [];
@@ -57,8 +59,14 @@ export function createLocalJukebox(deps) {
   let version = 0;
   const boot = Math.floor(random() * 0xffffffff).toString(16).padStart(8, "0");
 
-  let active = createAudio();
-  let standby = createAudio();
+  const makeAudio = () => {
+    const audio = createAudio();
+    if (leveller) leveller.attach(audio);
+    return audio;
+  };
+  let active = makeAudio();
+  let standby = makeAudio();
+  let levelId = null;
   let standbyKey = null;
   let loaded = false;
   let playing = false;
@@ -78,7 +86,27 @@ export function createLocalJukebox(deps) {
   const bump = () => { version += 1; };
   const newKeys = (count) => Array.from({ length: count }, () => nextKey++);
 
+  function endLevel() {
+    if (levelId === null) return;
+    const id = levelId;
+    levelId = null;
+    if (levelling()) leveller.trackEnded(id);
+  }
+
+  function resumeLevel() {
+    if (levelling()) leveller.resume();
+  }
+
   function applyOutput() {
+    if (levelling()) {
+      for (const audio of [active, standby]) {
+        audio.volume = 1;
+        audio.muted = false;
+      }
+      leveller.setVolume(gain);
+      leveller.setMuted(muted);
+      return;
+    }
     for (const audio of [active, standby]) {
       audio.volume = gain;
       audio.muted = muted;
@@ -170,6 +198,7 @@ export function createLocalJukebox(deps) {
   }
 
   function unload() {
+    endLevel();
     clearSrc(active);
     dropStandby();
     loaded = false;
@@ -212,6 +241,7 @@ export function createLocalJukebox(deps) {
 
   // Loads track `index` on the active element (or promotes the preloaded standby) and plays it.
   function begin(index, seconds = 0) {
+    endLevel();
     const preloaded = standbyKey !== null && standbyKey === keys[index];
     if (preloaded) {
       const old = active;
@@ -266,6 +296,10 @@ export function createLocalJukebox(deps) {
       if (!started) {
         started = true;
         playing = true;
+        if (levelling()) {
+          levelId = ids[current];
+          leveller.trackStarted(levelId);
+        }
         lastTime = Number(audio.currentTime) || 0;
         try {
           scrobble(ids[current], false);
@@ -382,6 +416,7 @@ export function createLocalJukebox(deps) {
     },
     start() {
       if (!ids.length) return;
+      resumeLevel();
       if (loaded) {
         playing = true;
         applyOutput();
@@ -415,6 +450,7 @@ export function createLocalJukebox(deps) {
         return;
       }
       if (playing) {
+        resumeLevel();
         begin(target, seconds);
       } else {
         unload();
@@ -544,6 +580,7 @@ export function createLocalJukebox(deps) {
     for (const [audio, type, fn] of listeners) {
       if (audio.removeEventListener) audio.removeEventListener(type, fn);
     }
+    endLevel();
     clearSrc(active);
     clearSrc(standby);
     playing = false;

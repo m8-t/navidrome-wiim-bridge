@@ -8,6 +8,12 @@ All notable changes to this project are listed here. The format follows
 Each release is published as a container image:
 `ghcr.io/m8-t/navidrome-wiim-bridge:<version>`.
 
+## [0.18.0] - 2026-12-18
+
+### Added
+
+- "Even out volume" in the settings sheet (on by default) for the browser output: a slow automatic gain with a limiter that evens out loud and quiet albums, measured from the audio that is playing. The gain found for a track is remembered in the browser. It does not apply to the WiiM.
+
 ## [0.17.0] - 2026-12-18
 
 ### Added
