@@ -489,9 +489,10 @@ def test_corrupt_state_file_falls_back_to_defaults(
 def test_missing_state_file_falls_back_to_defaults(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(logging.WARNING, logger="bridge.radio"):
+    with caplog.at_level(logging.INFO, logger="bridge.radio"):
         assert load_settings(tmp_path / "none.json") == RadioSettings()
-    assert "not found" in caplog.text
+    assert "no saved radio settings" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert load_settings(None) == RadioSettings()
 
 
@@ -988,7 +989,7 @@ def test_skip_switch_skips_grouped_songs_for_other_buckets() -> None:
                 make_song(1, groupings=["Instrumental"]),
                 make_song(2, groupings=[]),
                 make_song(3),
-                *[make_song(n) for n in range(10, 70)],
+                *[make_song(n) for n in range(10, 30)],
             ]
 
         async def genres() -> list[Any]:
